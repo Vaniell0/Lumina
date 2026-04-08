@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 import numpy as np
 
-from model import DSUNetSE, SegmenterNet, CharGridNet, PixelArtNet, MangaNet, MangaNetV2
+from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNet, MangaNetV2, MangaNetV3
 
 
 LMW_MAGIC = 0x004D4C57   # "LMW\0" little-endian
@@ -322,6 +322,87 @@ def _build_manga_v2_key_map() -> dict:
 MANGA_V2_KEY_MAP = _build_manga_v2_key_map()
 
 
+def _se_keys(pt_prefix: str, lmw_prefix: str) -> dict:
+    """Generate key mapping for an SEBlock."""
+    return {
+        f"{pt_prefix}.fc1.weight": f"{lmw_prefix}.fc1.weight",
+        f"{pt_prefix}.fc1.bias":   f"{lmw_prefix}.fc1.bias",
+        f"{pt_prefix}.fc2.weight": f"{lmw_prefix}.fc2.weight",
+        f"{pt_prefix}.fc2.bias":   f"{lmw_prefix}.fc2.bias",
+    }
+
+
+def _dilated_dsconv_keys(pt_prefix: str, lmw_prefix: str) -> dict:
+    """Generate key mapping for a DilatedDSConv block."""
+    return {
+        f"{pt_prefix}.dw.weight":  f"{lmw_prefix}.dw.weight",
+        f"{pt_prefix}.dw.bias":    f"{lmw_prefix}.dw.bias",
+        f"{pt_prefix}.bn1.weight": f"{lmw_prefix}.bn1.weight",
+        f"{pt_prefix}.bn1.bias":   f"{lmw_prefix}.bn1.bias",
+        f"{pt_prefix}.bn1.running_mean": f"{lmw_prefix}.bn1.running_mean",
+        f"{pt_prefix}.bn1.running_var":  f"{lmw_prefix}.bn1.running_var",
+        f"{pt_prefix}.pw.weight":  f"{lmw_prefix}.pw.weight",
+        f"{pt_prefix}.pw.bias":    f"{lmw_prefix}.pw.bias",
+        f"{pt_prefix}.bn2.weight": f"{lmw_prefix}.bn2.weight",
+        f"{pt_prefix}.bn2.bias":   f"{lmw_prefix}.bn2.bias",
+        f"{pt_prefix}.bn2.running_mean": f"{lmw_prefix}.bn2.running_mean",
+        f"{pt_prefix}.bn2.running_var":  f"{lmw_prefix}.bn2.running_var",
+    }
+
+
+def _build_manga_v3_key_map() -> dict:
+    """MangaNetV3 key map — wider + dilated + SE encoder + Sobel input."""
+    m = {}
+    # Encoder (4ch input, wider channels)
+    m.update(_dsconv_block_keys("enc1", "enc1", has_proj=True))    # 4→32
+    m.update(_dsconv_block_keys("enc2", "enc2", has_proj=True))    # 32→64
+    m.update(_se_keys("enc2_se", "enc2_se"))
+    m.update(_dsconv_block_keys("enc3", "enc3", has_proj=True))    # 64→96
+    m.update(_se_keys("enc3_se", "enc3_se"))
+
+    # Dilated conv
+    m.update(_dilated_dsconv_keys("dilated", "dilated"))
+
+    # Bottleneck + SE
+    m.update(_dsconv_block_keys("bottleneck.block", "bottleneck", has_proj=True))  # 96→128
+    m.update(_se_keys("bottleneck.se", "se"))
+
+    # Texture injection
+    m.update({
+        "texture.embed":          "texture.embed",
+        "texture.proj.weight":    "texture.proj.weight",
+        "texture.proj.bias":      "texture.proj.bias",
+    })
+
+    # Decoder stages (same pattern as V2)
+    for i, stage in [(3, "dec3"), (2, "dec2"), (1, "dec1")]:
+        m.update({
+            f"{stage}_proj.weight":          f"{stage}.proj.weight",
+            f"{stage}_proj.bias":            f"{stage}.proj.bias",
+            f"{stage}_proj_bn.weight":       f"{stage}.proj_bn.weight",
+            f"{stage}_proj_bn.bias":         f"{stage}.proj_bn.bias",
+            f"{stage}_proj_bn.running_mean": f"{stage}.proj_bn.running_mean",
+            f"{stage}_proj_bn.running_var":  f"{stage}.proj_bn.running_var",
+        })
+        m.update(_sft_keys(f"sft{i}", f"sft{i}"))
+        m.update(_dsconv_block_keys(stage, stage, has_proj=False))
+
+    # Decomposed head
+    m.update({
+        "head.line_conv.weight":     "head.line_conv.weight",
+        "head.line_conv.bias":       "head.line_conv.bias",
+        "head.tone_conv.weight":     "head.tone_conv.weight",
+        "head.tone_conv.bias":       "head.tone_conv.bias",
+        "head.line_act.bias":        "head.line_act.bias",
+        "head.line_act.log_temp":    "head.line_act.log_temp",
+    })
+
+    return m
+
+
+MANGA_V3_KEY_MAP = _build_manga_v3_key_map()
+
+
 def write_lmw(state_dict: dict, key_map: dict, output_path: str):
     """Write a PyTorch state_dict to .lmw binary format."""
     # Filter and remap keys
@@ -360,7 +441,7 @@ def write_lmw(state_dict: dict, key_map: dict, output_path: str):
 def main():
     parser = argparse.ArgumentParser(description="Export PyTorch weights to .lmw")
     parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
-    parser.add_argument("--model-type", choices=["style", "segmenter", "chargrid", "pixelart", "manga", "manga-v2"], default="style")
+    parser.add_argument("--model-type", choices=["style", "segmenter", "chargrid", "pixelart", "manga", "manga-v2", "manga-v3"], default="style")
     parser.add_argument("--out-channels", type=int, default=3,
                         help="Output channels for style model (default: 3)")
     parser.add_argument("--output", required=True, help="Output .lmw file path")
@@ -378,6 +459,8 @@ def main():
         key_map = CHARGRID_KEY_MAP
     elif args.model_type == "pixelart":
         key_map = PIXELART_KEY_MAP
+    elif args.model_type == "manga-v3":
+        key_map = MANGA_V3_KEY_MAP
     elif args.model_type == "manga-v2":
         key_map = MANGA_V2_KEY_MAP
     elif args.model_type == "manga":

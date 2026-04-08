@@ -181,6 +181,21 @@ def local_hf_energy_loss(output: torch.Tensor, real_manga: torch.Tensor,
     return F.l1_loss(out_energy, real_energy)
 
 
+def white_area_loss(tone_map: torch.Tensor, target: torch.Tensor,
+                    white_thresh: float = 0.9) -> torch.Tensor:
+    """Penalize dirty white areas — where target is white, tone should be clean 1.0.
+
+    Prevents the 'sandy' noise in flat white regions.
+    """
+    target_gray = target.mean(dim=1, keepdim=True)
+    white_mask = (target_gray > white_thresh).float()
+    n_white = white_mask.sum()
+    if n_white < 1.0:
+        return torch.tensor(0.0, device=tone_map.device)
+    # Penalize deviation from 1.0 in white areas
+    return ((1.0 - tone_map) * white_mask).sum() / n_white
+
+
 def line_supervision_loss(line_mask: torch.Tensor, target_edges: torch.Tensor,
                           threshold: float = 0.3) -> torch.Tensor:
     """L1 between predicted line mask and binarized Sobel edges of target.

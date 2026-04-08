@@ -401,6 +401,138 @@ class MangaNet(nn.Module):
         return self.head_act(self.head_conv(d1))
 
 
+class DilatedDSConv(nn.Module):
+    """Single depthwise-separable conv with dilation for expanded receptive field.
+
+    Adds ~dilation*4 pixels to effective RF with minimal params (residual).
+    """
+
+    def __init__(self, channels: int, dilation: int = 2):
+        super().__init__()
+        self.dw = nn.Conv2d(channels, channels, 3,
+                            padding=dilation, dilation=dilation,
+                            groups=channels, bias=True)
+        self.bn1 = nn.BatchNorm2d(channels)
+        self.pw = nn.Conv2d(channels, channels, 1, bias=True)
+        self.bn2 = nn.BatchNorm2d(channels)
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.relu(self.bn1(self.dw(x)))
+        out = self.relu(self.bn2(self.pw(out)))
+        return out + x  # residual
+
+
+class MangaNetV3(nn.Module):
+    """
+    V3: Wider + dilated RF + Sobel input + SE in encoder.
+
+    Changes from V2:
+    1. Input: 4ch (RGB + Sobel edge magnitude) — free edge hints
+    2. Wider encoder: 32/64/96 (was 24/48/96)
+    3. Dilated conv after enc3 — receptive field 12→~28px
+    4. SE blocks after enc2 and enc3 — channel attention in encoder
+    5. Bottleneck: 96→128 + SE + TextureInject (same as V2)
+    6. Decoder: SFT + DSConv at 96/64/32
+    7. Head: DecomposedHead(32)
+
+    ~200K params (budget 200K)
+    """
+
+    def __init__(self):
+        super().__init__()
+        # Encoder: 4ch input (RGB + Sobel)
+        self.enc1 = DSConvBlock(4, 32)
+        self.enc2 = DSConvBlock(32, 64)
+        self.enc2_se = SEBlock(64, reduction=4)
+        self.enc3 = DSConvBlock(64, 96)
+        self.enc3_se = SEBlock(96, reduction=4)
+        self.pool = nn.MaxPool2d(2, 2)
+
+        # Dilated conv for expanded receptive field
+        self.dilated = DilatedDSConv(96, dilation=2)   # +8px RF → ~28px total
+
+        # Bottleneck + SE + Texture
+        self.bottleneck = BottleneckBlock(96, 128, se_reduction=4)
+        self.texture = TextureInject(n_tex=8, spatial=32, out_ch=128)
+
+        # Decoder with SFT modulation
+        # Stage 3: 128→96
+        self.dec3_proj = nn.Conv2d(128, 96, 1, bias=True)
+        self.dec3_proj_bn = nn.BatchNorm2d(96)
+        self.sft3 = SFTBlock(96)
+        self.dec3 = DSConvBlock(96, 96)
+
+        # Stage 2: 96→64
+        self.dec2_proj = nn.Conv2d(96, 64, 1, bias=True)
+        self.dec2_proj_bn = nn.BatchNorm2d(64)
+        self.sft2 = SFTBlock(64)
+        self.dec2 = DSConvBlock(64, 64)
+
+        # Stage 1: 64→32
+        self.dec1_proj = nn.Conv2d(64, 32, 1, bias=True)
+        self.dec1_proj_bn = nn.BatchNorm2d(32)
+        self.sft1 = SFTBlock(32)
+        self.dec1 = DSConvBlock(32, 32)
+
+        self.up = nn.Upsample(scale_factor=2, mode="nearest")
+        self.relu = nn.ReLU(inplace=True)
+
+        # Decomposed head
+        self.head = DecomposedHead(in_ch=32)
+
+    @staticmethod
+    def sobel_input(rgb: torch.Tensor) -> torch.Tensor:
+        """Compute Sobel edge magnitude and cat as 4th channel.
+
+        Input: (B, 3, H, W) RGB [0,1]
+        Output: (B, 4, H, W) RGB + edges
+        """
+        gray = rgb.mean(dim=1, keepdim=True)
+        sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]],
+                                dtype=rgb.dtype, device=rgb.device).view(1, 1, 3, 3)
+        sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]],
+                                dtype=rgb.dtype, device=rgb.device).view(1, 1, 3, 3)
+        gx = F.conv2d(gray, sobel_x, padding=1)
+        gy = F.conv2d(gray, sobel_y, padding=1)
+        edges = torch.sqrt(gx * gx + gy * gy + 1e-8)
+        # Normalize to [0, 1] range
+        edges = edges / (edges.amax(dim=(2, 3), keepdim=True) + 1e-8)
+        return torch.cat([rgb, edges], dim=1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Prepend Sobel channel if input is 3ch
+        if x.shape[1] == 3:
+            x = self.sobel_input(x)
+
+        # Encoder
+        e1 = self.enc1(x)                          # H×W×32
+        e2 = self.enc2_se(self.enc2(self.pool(e1))) # H/2×W/2×64
+        e3 = self.enc3_se(self.enc3(self.pool(e2))) # H/4×W/4×96
+
+        # Dilated conv for expanded receptive field
+        e3 = self.dilated(e3)                       # RF +8px → ~28px total
+
+        # Bottleneck + texture injection
+        b = self.bottleneck(self.pool(e3))          # H/8×W/8×128
+        b = self.texture(b)
+
+        # Decoder with SFT modulation
+        d3 = self.relu(self.dec3_proj_bn(self.dec3_proj(self.up(b))))  # H/4×W/4×96
+        d3 = self.sft3(d3, e3)
+        d3 = self.dec3(d3)
+
+        d2 = self.relu(self.dec2_proj_bn(self.dec2_proj(self.up(d3)))) # H/2×W/2×64
+        d2 = self.sft2(d2, e2)
+        d2 = self.dec2(d2)
+
+        d1 = self.relu(self.dec1_proj_bn(self.dec1_proj(self.up(d2)))) # H×W×32
+        d1 = self.sft1(d1, e1)
+        d1 = self.dec1(d1)
+
+        return self.head(d1)  # (output_3ch, line_mask, tone_map)
+
+
 class MangaNetV2(nn.Module):
     """
     MangaNet with SFT skip connections, texture injection, and decomposed head.
@@ -517,3 +649,8 @@ if __name__ == "__main__":
     print(f"MangaNetV2 params: {count_params(mg2):,}")
     out, line, tone = mg2(x256)
     print(f"MangaNetV2 output: {out.shape}, line: {line.shape}, tone: {tone.shape}")
+
+    mg3 = MangaNetV3()
+    print(f"MangaNetV3 params: {count_params(mg3):,}")
+    out, line, tone = mg3(x256)
+    print(f"MangaNetV3 output: {out.shape}, line: {line.shape}, tone: {tone.shape}")
