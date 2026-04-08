@@ -5,10 +5,26 @@ sharpness, structural, and composite scoring for automatic ranking.
 """
 
 from dataclasses import dataclass, field, asdict
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
 import numpy as np
+
+
+@dataclass
+class DecomposedMetrics:
+    """Metrics specific to DecomposedHead (V2/V3 with line_mask + tone_map)."""
+    line_binarization: float = 0.0   # % of line_mask pixels >0.8 or <0.2. Goal: >70%
+    line_precision: float = 0.0      # line_mask vs Sobel(target) — lines where needed
+    line_recall: float = 0.0         # all target edges found
+    line_f1: float = 0.0             # harmonic mean
+    tone_purity: float = 0.0         # mean tone_map in white target areas. Goal: >0.95
+    tone_smoothness: float = 0.0     # Laplacian var of tone_map in non-line zones. Goal: <0.005
+    soft_threshold_temp: float = 0.0 # current SoftThreshold temperature (training progress)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 @dataclass
@@ -275,6 +291,113 @@ def _composite_score(m: MangaMetrics) -> float:
     return float(score)
 
 
+def compute_decomposed_metrics(
+    line_mask: torch.Tensor,
+    tone_map: torch.Tensor,
+    target: torch.Tensor,
+    model: Optional[object] = None,
+) -> DecomposedMetrics:
+    """Compute DecomposedHead-specific metrics.
+
+    Args:
+        line_mask: (B, 1, H, W) in [0, 1] — predicted line mask
+        tone_map:  (B, 1, H, W) in [0, 1] — predicted tone map
+        target:    (B, C, H, W) in [0, 1] — ground truth image
+        model:     optional model to extract SoftThreshold temperature
+    """
+    import cv2
+
+    dm = DecomposedMetrics()
+    line_np = line_mask.detach().cpu().numpy()  # (B, 1, H, W)
+    tone_np = tone_map.detach().cpu().numpy()
+    tgt_np = target.detach().cpu().numpy()
+    B = line_np.shape[0]
+
+    bin_sum = 0.0
+    lp_sum, lr_sum, lf1_sum = 0.0, 0.0, 0.0
+    purity_sum = 0.0
+    smooth_sum = 0.0
+
+    for i in range(B):
+        lm = line_np[i, 0]  # (H, W)
+        tm = tone_np[i, 0]
+        tgt_gray = tgt_np[i].transpose(1, 2, 0).mean(axis=2).astype(np.float32)
+
+        # line_binarization: % of pixels that are decisive (>0.8 or <0.2)
+        binary_frac = ((lm > 0.8) | (lm < 0.2)).mean()
+        bin_sum += binary_frac
+
+        # line_precision/recall vs Sobel(target)
+        t_edges = _sobel_edges_np(tgt_gray)
+        t_emax = t_edges.max()
+        if t_emax > 1e-6:
+            t_edges = t_edges / t_emax
+        t_binary = t_edges > 0.15
+        l_binary = lm > 0.5
+
+        tp = (l_binary & t_binary).sum()
+        fp = (l_binary & ~t_binary).sum()
+        fn = (~l_binary & t_binary).sum()
+        precision = tp / (tp + fp + 1e-8)
+        recall = tp / (tp + fn + 1e-8)
+        f1 = 2 * precision * recall / (precision + recall + 1e-8)
+        lp_sum += precision
+        lr_sum += recall
+        lf1_sum += f1
+
+        # tone_purity: mean tone_map where target is white (>0.9)
+        white_mask = tgt_gray > 0.9
+        if white_mask.sum() > 0:
+            purity_sum += tm[white_mask].mean()
+        else:
+            purity_sum += 1.0  # no white = perfect purity
+
+        # tone_smoothness: Laplacian variance of tone in non-line areas
+        non_line = (lm < 0.3).astype(np.float32)
+        tone_area = tm * non_line
+        if non_line.sum() > 0:
+            lap = cv2.Laplacian(tone_area, cv2.CV_32F)
+            smooth_sum += float(lap.var())
+
+    dm.line_binarization = float(bin_sum / B)
+    dm.line_precision = float(lp_sum / B)
+    dm.line_recall = float(lr_sum / B)
+    dm.line_f1 = float(lf1_sum / B)
+    dm.tone_purity = float(purity_sum / B)
+    dm.tone_smoothness = float(smooth_sum / B)
+
+    # Extract SoftThreshold temperature if model provided
+    if model is not None:
+        for name, param in (model.named_parameters() if hasattr(model, 'named_parameters') else []):
+            if 'log_temp' in name:
+                dm.soft_threshold_temp = float(param.exp().item())
+                break
+
+    return dm
+
+
+def composite_score_v3(base: MangaMetrics, decomposed: DecomposedMetrics) -> float:
+    """Extended composite score that includes DecomposedHead metrics.
+
+    Weights: 25% edge_f1, 20% ssim, 15% line_f1, 10% line_binarization,
+             10% tone_purity, 10% sharpness, 5% ink_match, 5% tone_smoothness
+    """
+    # tone_smoothness: lower is better, map <0.01 → 1.0, >0.03 → 0.0
+    smooth_score = max(0.0, 1.0 - decomposed.tone_smoothness / 0.03)
+
+    score = (
+        0.25 * base.edge_f1
+        + 0.20 * base.ssim
+        + 0.15 * decomposed.line_f1
+        + 0.10 * decomposed.line_binarization
+        + 0.10 * min(1.0, decomposed.tone_purity)
+        + 0.10 * _norm_clamp(base.laplacian_var, 0.0, 0.05)
+        + 0.05 * max(0.0, 1.0 - base.ink_coverage_error * 10)
+        + 0.05 * smooth_score
+    )
+    return float(score)
+
+
 def format_metrics_row(name: str, m: MangaMetrics, time_s: float = 0.0) -> str:
     """Format a single experiment result as a table row."""
     return (
@@ -287,4 +410,16 @@ def format_metrics_row(name: str, m: MangaMetrics, time_s: float = 0.0) -> str:
         f"lap={m.laplacian_var:.5f}  "
         f"hf_ratio={m.hf_energy_ratio:.3f}  "
         f"time={time_s:.1f}s"
+    )
+
+
+def format_decomposed_row(name: str, dm: DecomposedMetrics) -> str:
+    """Format DecomposedMetrics as a table row."""
+    return (
+        f"{name:<22s} "
+        f"line_bin={dm.line_binarization:.3f}  "
+        f"line_f1={dm.line_f1:.4f}  "
+        f"tone_pur={dm.tone_purity:.4f}  "
+        f"tone_sm={dm.tone_smoothness:.5f}  "
+        f"temp={dm.soft_threshold_temp:.2f}"
     )

@@ -789,13 +789,18 @@ def train_manga_v2(args):
 
 
 def train_manga_v3(args):
-    """Train MangaNetV3: wider + dilated RF + Sobel input + SE encoder."""
+    """Train MangaNetV3: wider + dilated RF + Sobel input + SE encoder.
+
+    Every epoch: saves checkpoint, computes metrics JSON, saves sample image.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
+    import json
     from tqdm import tqdm
     import random as _rnd
     from torch.utils.data import Subset
+    from metrics import compute_metrics, compute_decomposed_metrics, composite_score_v3
 
     full_dataset = MangaDataset(args.data_dir, size=args.size)
     full_size = len(full_dataset)
@@ -837,19 +842,14 @@ def train_manga_v3(args):
             print(f"  New layers (random init): {missing}")
     print(f"Model params: {count_params(model):,}")
 
-    # Samples directory
-    samples_dir = None
-    sample_every = getattr(args, 'sample_every', 0)
-    if sample_every > 0:
-        samples_dir = Path(args.output).parent / "samples_v3"
-        samples_dir.mkdir(parents=True, exist_ok=True)
+    # Always create directories for per-epoch artifacts
+    output_parent = Path(args.output).parent
+    checkpoints_dir = output_parent / "checkpoints_v3"
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    samples_dir = output_parent / "samples_v3"
+    samples_dir.mkdir(parents=True, exist_ok=True)
 
-    # Checkpoints
-    checkpoint_every = getattr(args, 'checkpoint_every', 0)
-    checkpoints_dir = None
-    if checkpoint_every > 0:
-        checkpoints_dir = Path(args.output).parent / "checkpoints_v3"
-        checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    sample_every = getattr(args, 'sample_every', 1)
 
     l1_loss = nn.L1Loss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -858,7 +858,7 @@ def train_manga_v3(args):
     )
 
     edge_weight = args.edge_weight
-    bin_weight = args.bin_weight
+    bin_weight = max(args.bin_weight, 0.3)   # V3: stronger binarization for sharp lines
     ffl_weight = args.ffl_weight
     dark_boost = args.dark_boost
     line_sup_weight = 0.3
@@ -869,6 +869,7 @@ def train_manga_v3(args):
     scaler = GradScaler("cuda", enabled=use_amp)
 
     best_val_loss = float("inf")
+    best_composite = 0.0
     patience = 40
     stale = 0
     val_every = getattr(args, 'val_every', 1)
@@ -888,7 +889,6 @@ def train_manga_v3(args):
                 target_edges = target_edges.to(device)
 
                 with autocast("cuda", enabled=use_amp):
-                    # Model computes Sobel internally from RGB
                     output, line_mask, tone_map = model(inputs)
 
                     loss_l1 = _weighted_l1(output, targets, dark_boost=dark_boost)
@@ -920,11 +920,17 @@ def train_manga_v3(args):
             train_total /= n_train
             scheduler.step()
 
+            # --- Per-epoch checkpoint (always) ---
+            cp_path = checkpoints_dir / f"epoch_{epoch+1:03d}.pt"
+            torch.save(model.state_dict(), cp_path)
+
             # Validation
             run_val = (epoch + 1) % val_every == 0 or epoch == 0
             if run_val:
                 model.eval()
                 val_total = 0.0
+                all_preds, all_targets = [], []
+                all_lines, all_tones = [], []
                 with torch.no_grad():
                     for inputs, targets, target_edges in val_loader:
                         inputs = inputs.to(device)
@@ -949,14 +955,44 @@ def train_manga_v3(args):
                                       + white_area_weight * loss_white.item()
                                       + ffl_weight * loss_ffl.item()) * inputs.size(0)
 
+                        all_preds.append(output.float().cpu())
+                        all_targets.append(targets.float().cpu())
+                        all_lines.append(line_mask.float().cpu())
+                        all_tones.append(tone_map.float().cpu())
+
                 val_total /= n_val
+
+                # --- Per-epoch metrics ---
+                preds_cat = torch.cat(all_preds)
+                tgts_cat = torch.cat(all_targets)
+                lines_cat = torch.cat(all_lines)
+                tones_cat = torch.cat(all_tones)
+
+                base_m = compute_metrics(preds_cat, tgts_cat)
+                decomp_m = compute_decomposed_metrics(lines_cat, tones_cat, tgts_cat, model)
+                v3_composite = composite_score_v3(base_m, decomp_m)
+
+                epoch_metrics = {
+                    "epoch": epoch + 1,
+                    "train_loss": train_total,
+                    "val_loss": val_total,
+                    "lr": optimizer.param_groups[0]["lr"],
+                    "composite_v3": v3_composite,
+                    "base": base_m.to_dict(),
+                    "decomposed": decomp_m.to_dict(),
+                }
+                metrics_path = checkpoints_dir / f"epoch_{epoch+1:03d}_metrics.json"
+                with open(metrics_path, "w") as f:
+                    json.dump(epoch_metrics, f, indent=2, default=lambda x: float(x))
             else:
                 val_total = best_val_loss
+                v3_composite = best_composite
 
             lr = optimizer.param_groups[0]["lr"]
-            val_str = f"val_loss={val_total:.6f}" if run_val else "val=skip"
+            val_str = f"val={val_total:.6f}" if run_val else "val=skip"
+            comp_str = f"comp_v3={v3_composite:.4f}" if run_val else ""
             print(f"Epoch {epoch+1:3d}/{args.epochs}  "
-                  f"train_loss={train_total:.6f}  {val_str}  lr={lr:.2e}", flush=True)
+                  f"train={train_total:.6f}  {val_str}  {comp_str}  lr={lr:.2e}", flush=True)
 
             if run_val and val_total < best_val_loss:
                 best_val_loss = val_total
@@ -969,14 +1005,14 @@ def train_manga_v3(args):
                     print(f"  Early stopping: no improvement for {patience} epochs", flush=True)
                     break
 
-            # Checkpoints
-            if checkpoints_dir and checkpoint_every > 0 and (epoch + 1) % checkpoint_every == 0:
-                cp_path = checkpoints_dir / f"epoch_{epoch+1:03d}.pt"
-                torch.save(model.state_dict(), cp_path)
-                print(f"  -> Checkpoint: {cp_path}", flush=True)
+            if run_val and v3_composite > best_composite:
+                best_composite = v3_composite
+                best_comp_path = Path(args.output).with_suffix('.best_composite.pt')
+                torch.save(model.state_dict(), best_comp_path)
+                print(f"  -> Best composite: {v3_composite:.4f} → {best_comp_path}", flush=True)
 
             # Visual samples: input | prediction | target | line_mask | tone_map
-            if samples_dir and sample_every > 0 and (epoch + 1) % sample_every == 0:
+            if sample_every > 0 and (epoch + 1) % sample_every == 0:
                 model.eval()
                 with torch.no_grad():
                     sample_in, sample_tgt, _ = next(iter(val_loader))
@@ -1006,8 +1042,9 @@ def train_manga_v3(args):
         torch.save(model.state_dict(), args.output)
         print(f"Model saved to: {args.output}", flush=True)
 
-    print(f"\nTraining complete. Best val_loss: {best_val_loss:.6f}", flush=True)
+    print(f"\nTraining complete. Best val_loss: {best_val_loss:.6f}, Best composite: {best_composite:.4f}", flush=True)
     print(f"Model saved to: {args.output}", flush=True)
+    print(f"Checkpoints: {checkpoints_dir}/", flush=True)
 
 
 def main():
