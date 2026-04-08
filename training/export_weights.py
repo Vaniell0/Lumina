@@ -1,0 +1,393 @@
+"""
+Export PyTorch model weights to .lmw (Lumina Model Weights) binary format.
+
+Usage:
+    python export_weights.py \
+        --checkpoint models/ascii.pt \
+        --model-type style \
+        --output ../models/ascii.lmw
+
+.lmw format:
+    Header:  magic(4) "LMW\\0" | version(4) | n_layers(4)
+    Per layer: name_len(4) | name(N) | n_dims(4) | dims[](4×n) | data(float32[])
+"""
+
+import argparse
+import struct
+from pathlib import Path
+
+import torch
+import numpy as np
+
+from model import DSUNetSE, SegmenterNet, CharGridNet, PixelArtNet, MangaNet, MangaNetV2
+
+
+LMW_MAGIC = 0x004D4C57   # "LMW\0" little-endian
+LMW_VERSION = 1
+
+
+def _dsconv_block_keys(pt_prefix: str, lmw_prefix: str, has_proj: bool) -> dict:
+    """Generate key mapping for a DSConvBlock."""
+    m = {
+        f"{pt_prefix}.dw1.weight":  f"{lmw_prefix}.dw1.weight",
+        f"{pt_prefix}.dw1.bias":    f"{lmw_prefix}.dw1.bias",
+        f"{pt_prefix}.bn1.weight":  f"{lmw_prefix}.bn1.weight",
+        f"{pt_prefix}.bn1.bias":    f"{lmw_prefix}.bn1.bias",
+        f"{pt_prefix}.bn1.running_mean": f"{lmw_prefix}.bn1.running_mean",
+        f"{pt_prefix}.bn1.running_var":  f"{lmw_prefix}.bn1.running_var",
+        f"{pt_prefix}.pw1.weight":  f"{lmw_prefix}.pw1.weight",
+        f"{pt_prefix}.pw1.bias":    f"{lmw_prefix}.pw1.bias",
+        f"{pt_prefix}.bn2.weight":  f"{lmw_prefix}.bn2.weight",
+        f"{pt_prefix}.bn2.bias":    f"{lmw_prefix}.bn2.bias",
+        f"{pt_prefix}.bn2.running_mean": f"{lmw_prefix}.bn2.running_mean",
+        f"{pt_prefix}.bn2.running_var":  f"{lmw_prefix}.bn2.running_var",
+        f"{pt_prefix}.dw2.weight":  f"{lmw_prefix}.dw2.weight",
+        f"{pt_prefix}.dw2.bias":    f"{lmw_prefix}.dw2.bias",
+        f"{pt_prefix}.bn3.weight":  f"{lmw_prefix}.bn3.weight",
+        f"{pt_prefix}.bn3.bias":    f"{lmw_prefix}.bn3.bias",
+        f"{pt_prefix}.bn3.running_mean": f"{lmw_prefix}.bn3.running_mean",
+        f"{pt_prefix}.bn3.running_var":  f"{lmw_prefix}.bn3.running_var",
+        f"{pt_prefix}.pw2.weight":  f"{lmw_prefix}.pw2.weight",
+        f"{pt_prefix}.pw2.bias":    f"{lmw_prefix}.pw2.bias",
+        f"{pt_prefix}.bn4.weight":  f"{lmw_prefix}.bn4.weight",
+        f"{pt_prefix}.bn4.bias":    f"{lmw_prefix}.bn4.bias",
+        f"{pt_prefix}.bn4.running_mean": f"{lmw_prefix}.bn4.running_mean",
+        f"{pt_prefix}.bn4.running_var":  f"{lmw_prefix}.bn4.running_var",
+    }
+    if has_proj:
+        m.update({
+            f"{pt_prefix}.res_proj.weight": f"{lmw_prefix}.res_proj.weight",
+            f"{pt_prefix}.res_proj.bias":   f"{lmw_prefix}.res_proj.bias",
+            f"{pt_prefix}.res_bn.weight":   f"{lmw_prefix}.res_bn.weight",
+            f"{pt_prefix}.res_bn.bias":     f"{lmw_prefix}.res_bn.bias",
+            f"{pt_prefix}.res_bn.running_mean": f"{lmw_prefix}.res_bn.running_mean",
+            f"{pt_prefix}.res_bn.running_var":  f"{lmw_prefix}.res_bn.running_var",
+        })
+    return m
+
+
+def _build_style_key_map() -> dict:
+    m = {}
+    # Encoder blocks (all have projection)
+    m.update(_dsconv_block_keys("enc1", "enc1", has_proj=True))
+    m.update(_dsconv_block_keys("enc2", "enc2", has_proj=True))
+    m.update(_dsconv_block_keys("enc3", "enc3", has_proj=True))
+    # Bottleneck (DSConvBlock + SE)
+    m.update(_dsconv_block_keys("bottleneck.block", "bottleneck", has_proj=True))
+    # SE block
+    m.update({
+        "bottleneck.se.fc1.weight": "se.fc1.weight",
+        "bottleneck.se.fc1.bias":   "se.fc1.bias",
+        "bottleneck.se.fc2.weight": "se.fc2.weight",
+        "bottleneck.se.fc2.bias":   "se.fc2.bias",
+    })
+    # Decoder reduce convs + DSConvBlocks (no projection, C_in == C_out)
+    m.update({
+        "dec3_reduce.weight":             "dec3.reduce.weight",
+        "dec3_reduce.bias":               "dec3.reduce.bias",
+        "dec3_reduce_bn.weight":          "dec3.reduce_bn.weight",
+        "dec3_reduce_bn.bias":            "dec3.reduce_bn.bias",
+        "dec3_reduce_bn.running_mean":    "dec3.reduce_bn.running_mean",
+        "dec3_reduce_bn.running_var":     "dec3.reduce_bn.running_var",
+    })
+    m.update(_dsconv_block_keys("dec3", "dec3", has_proj=False))
+    m.update({
+        "dec2_reduce.weight":             "dec2.reduce.weight",
+        "dec2_reduce.bias":               "dec2.reduce.bias",
+        "dec2_reduce_bn.weight":          "dec2.reduce_bn.weight",
+        "dec2_reduce_bn.bias":            "dec2.reduce_bn.bias",
+        "dec2_reduce_bn.running_mean":    "dec2.reduce_bn.running_mean",
+        "dec2_reduce_bn.running_var":     "dec2.reduce_bn.running_var",
+    })
+    m.update(_dsconv_block_keys("dec2", "dec2", has_proj=False))
+    m.update({
+        "dec1_reduce.weight":             "dec1.reduce.weight",
+        "dec1_reduce.bias":               "dec1.reduce.bias",
+        "dec1_reduce_bn.weight":          "dec1.reduce_bn.weight",
+        "dec1_reduce_bn.bias":            "dec1.reduce_bn.bias",
+        "dec1_reduce_bn.running_mean":    "dec1.reduce_bn.running_mean",
+        "dec1_reduce_bn.running_var":     "dec1.reduce_bn.running_var",
+    })
+    m.update(_dsconv_block_keys("dec1", "dec1", has_proj=False))
+    # Output head
+    m.update({
+        "head.0.weight": "head.conv.weight",
+        "head.0.bias":   "head.conv.bias",
+    })
+    return m
+
+
+def _build_segmenter_key_map() -> dict:
+    m = {}
+    m.update(_dsconv_block_keys("conv1", "conv1", has_proj=True))
+    m.update(_dsconv_block_keys("conv2", "conv2", has_proj=True))
+    m.update(_dsconv_block_keys("conv3", "conv3", has_proj=True))
+    m.update({
+        "head.weight": "head.weight",
+        "head.bias":   "head.bias",
+    })
+    return m
+
+
+def _build_chargrid_key_map() -> dict:
+    m = {}
+    # Encoder blocks
+    m.update(_dsconv_block_keys("enc1", "enc1", has_proj=True))   # 3→32
+    m.update(_dsconv_block_keys("enc2", "enc2", has_proj=True))   # 32→64
+    m.update(_dsconv_block_keys("enc3", "enc3", has_proj=False))  # 64→64
+    # Glyph head
+    m.update({
+        "glyph_head.weight": "glyph_head.weight",
+        "glyph_head.bias":   "glyph_head.bias",
+    })
+    # Color head
+    m.update({
+        "color_head.0.weight": "color_head.weight",
+        "color_head.0.bias":   "color_head.bias",
+    })
+    # Orientation head
+    m.update({
+        "orient_head.0.weight": "orient_head.weight",
+        "orient_head.0.bias":   "orient_head.bias",
+    })
+    return m
+
+
+def _build_pixelart_key_map() -> dict:
+    m = {}
+    # Encoder blocks
+    m.update(_dsconv_block_keys("enc1", "enc1", has_proj=True))   # 3→32
+    m.update(_dsconv_block_keys("enc2", "enc2", has_proj=True))   # 32→64
+    m.update(_dsconv_block_keys("enc3", "enc3", has_proj=False))  # 64→64
+    m.update(_dsconv_block_keys("enc4", "enc4", has_proj=False))  # 64→64
+    # Color heads (nn.Sequential: index 0 is Conv2d)
+    m.update({
+        "color_fine.0.weight": "color_fine.weight",
+        "color_fine.0.bias":   "color_fine.bias",
+        "color_mid.0.weight":  "color_mid.weight",
+        "color_mid.0.bias":    "color_mid.bias",
+        "color_coarse.0.weight": "color_coarse.weight",
+        "color_coarse.0.bias":   "color_coarse.bias",
+    })
+    # Detail head
+    m.update({
+        "detail_head.0.weight": "detail_head.weight",
+        "detail_head.0.bias":   "detail_head.bias",
+    })
+    return m
+
+
+STYLE_KEY_MAP = _build_style_key_map()
+SEGMENTER_KEY_MAP = _build_segmenter_key_map()
+CHARGRID_KEY_MAP = _build_chargrid_key_map()
+def _build_manga_key_map() -> dict:
+    """MangaNet key map — DSUNetSE with channels 24/48/96/128."""
+    m = {}
+    # Encoder blocks (all have projection)
+    m.update(_dsconv_block_keys("enc1", "enc1", has_proj=True))    # 3→24
+    m.update(_dsconv_block_keys("enc2", "enc2", has_proj=True))    # 24→48
+    m.update(_dsconv_block_keys("enc3", "enc3", has_proj=True))    # 48→96
+    # Bottleneck (DSConvBlock + SE)
+    m.update(_dsconv_block_keys("bottleneck.block", "bottleneck", has_proj=True))  # 96→128
+    # SE block
+    m.update({
+        "bottleneck.se.fc1.weight": "se.fc1.weight",
+        "bottleneck.se.fc1.bias":   "se.fc1.bias",
+        "bottleneck.se.fc2.weight": "se.fc2.weight",
+        "bottleneck.se.fc2.bias":   "se.fc2.bias",
+    })
+    # Decoder reduce convs + DSConvBlocks
+    m.update({
+        "dec3_reduce.weight":             "dec3.reduce.weight",
+        "dec3_reduce.bias":               "dec3.reduce.bias",
+        "dec3_reduce_bn.weight":          "dec3.reduce_bn.weight",
+        "dec3_reduce_bn.bias":            "dec3.reduce_bn.bias",
+        "dec3_reduce_bn.running_mean":    "dec3.reduce_bn.running_mean",
+        "dec3_reduce_bn.running_var":     "dec3.reduce_bn.running_var",
+    })
+    m.update(_dsconv_block_keys("dec3", "dec3", has_proj=False))   # 96→96
+    m.update({
+        "dec2_reduce.weight":             "dec2.reduce.weight",
+        "dec2_reduce.bias":               "dec2.reduce.bias",
+        "dec2_reduce_bn.weight":          "dec2.reduce_bn.weight",
+        "dec2_reduce_bn.bias":            "dec2.reduce_bn.bias",
+        "dec2_reduce_bn.running_mean":    "dec2.reduce_bn.running_mean",
+        "dec2_reduce_bn.running_var":     "dec2.reduce_bn.running_var",
+    })
+    m.update(_dsconv_block_keys("dec2", "dec2", has_proj=False))   # 48→48
+    m.update({
+        "dec1_reduce.weight":             "dec1.reduce.weight",
+        "dec1_reduce.bias":               "dec1.reduce.bias",
+        "dec1_reduce_bn.weight":          "dec1.reduce_bn.weight",
+        "dec1_reduce_bn.bias":            "dec1.reduce_bn.bias",
+        "dec1_reduce_bn.running_mean":    "dec1.reduce_bn.running_mean",
+        "dec1_reduce_bn.running_var":     "dec1.reduce_bn.running_var",
+    })
+    m.update(_dsconv_block_keys("dec1", "dec1", has_proj=False))   # 24→24
+    # Output head
+    m.update({
+        "head.0.weight": "head.conv.weight",
+        "head.0.bias":   "head.conv.bias",
+    })
+    return m
+
+
+PIXELART_KEY_MAP = _build_pixelart_key_map()
+MANGA_KEY_MAP = _build_manga_key_map()
+
+
+def _sft_keys(pt_prefix: str, lmw_prefix: str) -> dict:
+    """Generate key mapping for an SFTBlock."""
+    return {
+        f"{pt_prefix}.gamma_conv.weight": f"{lmw_prefix}.gamma_conv.weight",
+        f"{pt_prefix}.gamma_conv.bias":   f"{lmw_prefix}.gamma_conv.bias",
+        f"{pt_prefix}.beta_conv.weight":  f"{lmw_prefix}.beta_conv.weight",
+        f"{pt_prefix}.beta_conv.bias":    f"{lmw_prefix}.beta_conv.bias",
+    }
+
+
+def _build_manga_v2_key_map() -> dict:
+    """MangaNetV2 key map — SFT decoder + texture inject + decomposed head."""
+    m = {}
+    # Encoder (identical to MangaNet)
+    m.update(_dsconv_block_keys("enc1", "enc1", has_proj=True))    # 3→24
+    m.update(_dsconv_block_keys("enc2", "enc2", has_proj=True))    # 24→48
+    m.update(_dsconv_block_keys("enc3", "enc3", has_proj=True))    # 48→96
+
+    # Bottleneck + SE
+    m.update(_dsconv_block_keys("bottleneck.block", "bottleneck", has_proj=True))  # 96→128
+    m.update({
+        "bottleneck.se.fc1.weight": "se.fc1.weight",
+        "bottleneck.se.fc1.bias":   "se.fc1.bias",
+        "bottleneck.se.fc2.weight": "se.fc2.weight",
+        "bottleneck.se.fc2.bias":   "se.fc2.bias",
+    })
+
+    # Texture injection
+    m.update({
+        "texture.embed":          "texture.embed",
+        "texture.proj.weight":    "texture.proj.weight",
+        "texture.proj.bias":      "texture.proj.bias",
+    })
+
+    # Decoder stage 3: proj + SFT + DSConv
+    m.update({
+        "dec3_proj.weight":             "dec3.proj.weight",
+        "dec3_proj.bias":               "dec3.proj.bias",
+        "dec3_proj_bn.weight":          "dec3.proj_bn.weight",
+        "dec3_proj_bn.bias":            "dec3.proj_bn.bias",
+        "dec3_proj_bn.running_mean":    "dec3.proj_bn.running_mean",
+        "dec3_proj_bn.running_var":     "dec3.proj_bn.running_var",
+    })
+    m.update(_sft_keys("sft3", "sft3"))
+    m.update(_dsconv_block_keys("dec3", "dec3", has_proj=False))
+
+    # Decoder stage 2
+    m.update({
+        "dec2_proj.weight":             "dec2.proj.weight",
+        "dec2_proj.bias":               "dec2.proj.bias",
+        "dec2_proj_bn.weight":          "dec2.proj_bn.weight",
+        "dec2_proj_bn.bias":            "dec2.proj_bn.bias",
+        "dec2_proj_bn.running_mean":    "dec2.proj_bn.running_mean",
+        "dec2_proj_bn.running_var":     "dec2.proj_bn.running_var",
+    })
+    m.update(_sft_keys("sft2", "sft2"))
+    m.update(_dsconv_block_keys("dec2", "dec2", has_proj=False))
+
+    # Decoder stage 1
+    m.update({
+        "dec1_proj.weight":             "dec1.proj.weight",
+        "dec1_proj.bias":               "dec1.proj.bias",
+        "dec1_proj_bn.weight":          "dec1.proj_bn.weight",
+        "dec1_proj_bn.bias":            "dec1.proj_bn.bias",
+        "dec1_proj_bn.running_mean":    "dec1.proj_bn.running_mean",
+        "dec1_proj_bn.running_var":     "dec1.proj_bn.running_var",
+    })
+    m.update(_sft_keys("sft1", "sft1"))
+    m.update(_dsconv_block_keys("dec1", "dec1", has_proj=False))
+
+    # Decomposed head
+    m.update({
+        "head.line_conv.weight":     "head.line_conv.weight",
+        "head.line_conv.bias":       "head.line_conv.bias",
+        "head.tone_conv.weight":     "head.tone_conv.weight",
+        "head.tone_conv.bias":       "head.tone_conv.bias",
+        "head.line_act.bias":        "head.line_act.bias",
+        "head.line_act.log_temp":    "head.line_act.log_temp",
+    })
+
+    return m
+
+
+MANGA_V2_KEY_MAP = _build_manga_v2_key_map()
+
+
+def write_lmw(state_dict: dict, key_map: dict, output_path: str):
+    """Write a PyTorch state_dict to .lmw binary format."""
+    # Filter and remap keys
+    layers = []
+    for pt_key, lmw_name in key_map.items():
+        if pt_key not in state_dict:
+            print(f"  Warning: key '{pt_key}' not found in checkpoint, skipping")
+            continue
+        tensor = state_dict[pt_key].cpu().numpy().astype(np.float32)
+        layers.append((lmw_name, tensor))
+
+    with open(output_path, "wb") as f:
+        # Header
+        f.write(struct.pack("<I", LMW_MAGIC))
+        f.write(struct.pack("<I", LMW_VERSION))
+        f.write(struct.pack("<I", len(layers)))
+
+        for name, tensor in layers:
+            name_bytes = name.encode("utf-8")
+            f.write(struct.pack("<I", len(name_bytes)))
+            f.write(name_bytes)
+
+            shape = tensor.shape
+            f.write(struct.pack("<I", len(shape)))
+            for d in shape:
+                f.write(struct.pack("<I", d))
+
+            f.write(tensor.tobytes())
+
+    total_params = sum(t.size for _, t in layers)
+    total_bytes = Path(output_path).stat().st_size
+    print(f"Exported {len(layers)} layers, {total_params:,} parameters, "
+          f"{total_bytes:,} bytes → {output_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Export PyTorch weights to .lmw")
+    parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
+    parser.add_argument("--model-type", choices=["style", "segmenter", "chargrid", "pixelart", "manga", "manga-v2"], default="style")
+    parser.add_argument("--out-channels", type=int, default=3,
+                        help="Output channels for style model (default: 3)")
+    parser.add_argument("--output", required=True, help="Output .lmw file path")
+    args = parser.parse_args()
+
+    # Load checkpoint
+    state_dict = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    print(f"Loaded checkpoint: {args.checkpoint}")
+    print(f"Keys: {len(state_dict)}")
+
+    # Select key map
+    if args.model_type == "segmenter":
+        key_map = SEGMENTER_KEY_MAP
+    elif args.model_type == "chargrid":
+        key_map = CHARGRID_KEY_MAP
+    elif args.model_type == "pixelart":
+        key_map = PIXELART_KEY_MAP
+    elif args.model_type == "manga-v2":
+        key_map = MANGA_V2_KEY_MAP
+    elif args.model_type == "manga":
+        key_map = MANGA_KEY_MAP
+    else:
+        key_map = STYLE_KEY_MAP
+
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+    write_lmw(state_dict, key_map, args.output)
+
+
+if __name__ == "__main__":
+    main()
