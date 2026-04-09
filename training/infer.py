@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 
-from model import MangaNet
+from model import MangaNet, MangaNetV2, MangaNetV3
 
 
 def load_and_preprocess(path: str, size: int = 0) -> tuple[torch.Tensor, tuple[int, int]]:
@@ -45,19 +45,31 @@ def main():
     parser.add_argument("--model", default="models/manga.pt", help="Model checkpoint")
     parser.add_argument("--output", "-o", default="/tmp/manga_infer.png", help="Output path")
     parser.add_argument("--size", type=int, default=0, help="Processing size (0=native resolution)")
+    parser.add_argument("--model-type", choices=["manga", "manga-v2", "manga-v3"],
+                        default="manga", help="Model architecture")
     parser.add_argument("--compare", action="store_true", help="Side-by-side input|output")
     args = parser.parse_args()
 
-    model = MangaNet()
+    if args.model_type == "manga-v3":
+        model = MangaNetV3()
+    elif args.model_type == "manga-v2":
+        model = MangaNetV2()
+    else:
+        model = MangaNet()
+
     ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
     model.load_state_dict(ckpt)
     model.eval()
-    print(f"Loaded {args.model}")
+    print(f"Loaded {args.model} ({args.model_type})")
 
     inp, orig_hw = load_and_preprocess(args.image, args.size)
+    decomposed = args.model_type in ("manga-v2", "manga-v3")
 
     with torch.no_grad():
-        out = model(inp)
+        if decomposed:
+            out, line_mask, tone_map = model(inp)
+        else:
+            out = model(inp)
 
     out_img = tensor_to_image(out)
     out_bgr = cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR)
@@ -65,7 +77,14 @@ def main():
     if args.compare:
         inp_img = tensor_to_image(inp)
         inp_bgr = cv2.cvtColor(inp_img, cv2.COLOR_RGB2BGR)
-        result = np.hstack([inp_bgr, out_bgr])
+        panels = [inp_bgr, out_bgr]
+        if decomposed:
+            line_img = (line_mask.squeeze().clamp(0, 1).numpy() * 255).astype(np.uint8)
+            line_bgr = cv2.cvtColor(np.stack([line_img]*3, axis=-1), cv2.COLOR_RGB2BGR)
+            tone_img = (tone_map.squeeze().clamp(0, 1).numpy() * 255).astype(np.uint8)
+            tone_bgr = cv2.cvtColor(np.stack([tone_img]*3, axis=-1), cv2.COLOR_RGB2BGR)
+            panels.extend([line_bgr, tone_bgr])
+        result = np.hstack(panels)
     else:
         result = out_bgr
 
