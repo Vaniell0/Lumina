@@ -458,13 +458,14 @@ class MangaNetV3(nn.Module):
 
 
 class LightAttentionBlock(nn.Module):
-    """Lightweight spatial self-attention (~27K params at dim=80).
+    """Lightweight spatial self-attention with separate Q/K + positional embedding.
 
-    Shared Q=K projection, DWConv+PW FFN substitute.
     Designed for bottleneck use at low spatial resolution (32×32).
+    Separate Q and K projections for richer attention patterns.
+    Learnable 2D positional embedding for spatial awareness.
     """
 
-    def __init__(self, dim: int, heads: int = 4):
+    def __init__(self, dim: int, heads: int = 4, max_spatial: int = 32):
         super().__init__()
         assert dim % heads == 0
         self.heads = heads
@@ -472,9 +473,16 @@ class LightAttentionBlock(nn.Module):
         self.scale = self.head_dim ** -0.5
 
         self.norm1 = nn.BatchNorm2d(dim)
-        self.qk = nn.Conv2d(dim, dim, 1, bias=True)    # shared Q=K
+        self.q = nn.Conv2d(dim, dim, 1, bias=True)
+        self.k = nn.Conv2d(dim, dim, 1, bias=True)
         self.v = nn.Conv2d(dim, dim, 1, bias=True)
         self.proj = nn.Conv2d(dim, dim, 1, bias=True)
+
+        # Factored 1D positional embeddings (much smaller than 2D)
+        self.pos_h = nn.Parameter(torch.zeros(1, dim, max_spatial, 1))
+        self.pos_w = nn.Parameter(torch.zeros(1, dim, 1, max_spatial))
+        nn.init.trunc_normal_(self.pos_h, std=0.02)
+        nn.init.trunc_normal_(self.pos_w, std=0.02)
 
         self.norm2 = nn.BatchNorm2d(dim)
         self.dw = nn.Conv2d(dim, dim, 3, padding=1, groups=dim, bias=True)
@@ -484,10 +492,17 @@ class LightAttentionBlock(nn.Module):
         B, C, H, W = x.shape
         N = H * W
 
-        # Self-attention with shared Q=K
-        z = self.norm1(x)
-        q = self.qk(z).reshape(B, self.heads, self.head_dim, N).permute(0, 1, 3, 2)
-        k = q  # shared Q=K
+        # Add factored positional embedding
+        ph = self.pos_h[:, :, :H, :] if self.pos_h.shape[2] >= H else \
+             F.interpolate(self.pos_h, size=(H, 1), mode="bilinear", align_corners=False)
+        pw = self.pos_w[:, :, :, :W] if self.pos_w.shape[3] >= W else \
+             F.interpolate(self.pos_w, size=(1, W), mode="bilinear", align_corners=False)
+
+        z = self.norm1(x) + ph + pw
+
+        # Self-attention with separate Q and K
+        q = self.q(z).reshape(B, self.heads, self.head_dim, N).permute(0, 1, 3, 2)
+        k = self.k(z).reshape(B, self.heads, self.head_dim, N).permute(0, 1, 3, 2)
         v = self.v(z).reshape(B, self.heads, self.head_dim, N).permute(0, 1, 3, 2)
 
         attn = (q @ k.transpose(-2, -1)) * self.scale  # (B, h, N, N)
@@ -502,23 +517,57 @@ class LightAttentionBlock(nn.Module):
         return x
 
 
+class AdaLN(nn.Module):
+    """Adaptive Layer Normalization: style token modulates features via affine transform.
+
+    Given style embedding s (dim,), produces per-channel gamma and beta:
+        out = gamma * GroupNorm(x) + beta
+    """
+
+    def __init__(self, dim: int, n_groups: int = 8):
+        super().__init__()
+        self.norm = nn.GroupNorm(n_groups, dim)
+        self.proj = nn.Linear(dim, dim * 2)  # gamma + beta
+
+    def forward(self, x: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
+        # style: (B, dim) or (dim,)
+        params = self.proj(style)  # (B, dim*2) or (dim*2,)
+        if params.dim() == 1:
+            params = params.unsqueeze(0)
+        gamma, beta = params.chunk(2, dim=-1)
+        # Reshape for spatial broadcast: (B, dim, 1, 1)
+        gamma = gamma.unsqueeze(-1).unsqueeze(-1) + 1.0  # center at 1.0
+        beta = beta.unsqueeze(-1).unsqueeze(-1)
+        return gamma * self.norm(x) + beta
+
+
 class MangaNetV4(nn.Module):
     """
-    V4: Hybrid CNN + Bottleneck Attention.
+    V4: Hybrid CNN + Bottleneck Attention + Style Tokens.
 
-    Changes from V3:
-    1. Narrower channels: 32/56/80 (was 32/64/96) — fits attention budget
-    2. Bottleneck: DSConvBlock(80→80) + 2× LightAttentionBlock
-       - Replaces SE + TextureInject with true spatial self-attention
-       - Global context at 32×32 resolution (1024 tokens)
-    3. Skip projections: enc features projected to match narrower decoder
-    4. Decoder: 56/32/32 (narrower to compensate for attention params)
+    Key features:
+    1. Channels: 32/56/80, bottleneck 80
+    2. Bottleneck: DSConvBlock + 2× LightAttentionBlock (separate Q/K, positional embed)
+    3. Style tokens: 8 learnable tokens (dim=80), AdaLN modulation after attention
+       - Training: random token per sample
+       - Inference: user selects style (clean lines, heavy hatching, etc.)
+    4. Skip projections + SFT decoder
+    5. Decomposed head (line + tone)
 
-    ~152K params (budget 150K)
+    ~155K params
     """
 
-    def __init__(self):
+    N_STYLES = 8
+    STYLE_NAMES = [
+        "clean_lines", "heavy_ink", "screentone", "hatching",
+        "spot_blacks", "soft_shading", "minimal", "detailed",
+    ]
+
+    def __init__(self, n_styles: int = 8, n_attn_blocks: int = 2):
         super().__init__()
+        self.n_styles = n_styles
+        bn_dim = 80
+
         # Encoder: 4ch input (RGB + Sobel)
         self.enc1 = DSConvBlock(4, 32)
         self.enc2 = DSConvBlock(32, 56)
@@ -530,10 +579,15 @@ class MangaNetV4(nn.Module):
         # Dilated conv for expanded receptive field
         self.dilated = DilatedDSConv(80, dilation=2)
 
-        # Bottleneck: DSConv + Attention (no SE, no texture)
-        self.bottleneck = DSConvBlock(80, 80)
-        self.attn1 = LightAttentionBlock(80, heads=4)
-        self.attn2 = LightAttentionBlock(80, heads=4)
+        # Bottleneck: DSConv + Attention
+        self.bottleneck = DSConvBlock(80, bn_dim)
+        self.attn_blocks = nn.ModuleList([
+            LightAttentionBlock(bn_dim, heads=4) for _ in range(n_attn_blocks)
+        ])
+
+        # Style tokens + AdaLN
+        self.style_tokens = nn.Parameter(torch.randn(n_styles, bn_dim) * 0.02)
+        self.adaln = AdaLN(bn_dim)
 
         # Skip projections: adapt encoder channels to decoder channels
         self.skip3_proj = nn.Conv2d(80, 56, 1, bias=True)
@@ -541,7 +595,7 @@ class MangaNetV4(nn.Module):
 
         # Decoder with SFT modulation
         # Stage 3: 80→56
-        self.dec3_proj = nn.Conv2d(80, 56, 1, bias=True)
+        self.dec3_proj = nn.Conv2d(bn_dim, 56, 1, bias=True)
         self.dec3_proj_bn = nn.BatchNorm2d(56)
         self.sft3 = SFTBlock(56)
         self.dec3 = DSConvBlock(56, 56)
@@ -578,10 +632,21 @@ class MangaNetV4(nn.Module):
         edges = edges / (edges.amax(dim=(2, 3), keepdim=True) + 1e-8)
         return torch.cat([rgb, edges], dim=1)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, style_idx: int | None = None
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Prepend Sobel channel if input is 3ch
         if x.shape[1] == 3:
             x = self.sobel_input(x)
+
+        B = x.shape[0]
+
+        # Select style token
+        if style_idx is not None:
+            style = self.style_tokens[style_idx]  # (dim,)
+        else:
+            # Training: random style per sample
+            idx = torch.randint(self.n_styles, (B,), device=x.device)
+            style = self.style_tokens[idx]  # (B, dim)
 
         # Encoder
         e1 = self.enc1(x)                           # H×W×32
@@ -589,10 +654,11 @@ class MangaNetV4(nn.Module):
         e3 = self.enc3_se(self.enc3(self.pool(e2)))  # H/4×W/4×80
         e3 = self.dilated(e3)                        # RF +8px
 
-        # Bottleneck with spatial attention
+        # Bottleneck with spatial attention + style modulation
         b = self.bottleneck(self.pool(e3))           # H/8×W/8×80
-        b = self.attn1(b)
-        b = self.attn2(b)
+        for attn in self.attn_blocks:
+            b = attn(b)
+        b = self.adaln(b, style)                     # style-conditioned AdaLN
 
         # Decoder with SFT modulation + skip projections
         d3 = self.relu(self.dec3_proj_bn(self.dec3_proj(self.up(b))))  # H/4×W/4×56

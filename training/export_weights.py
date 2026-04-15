@@ -312,22 +312,14 @@ def detect_manga_meta(model: torch.nn.Module) -> dict[str, str]:
     enc3_out = model.enc3.pw1.weight.shape[0]
     meta["encoder_channels"] = f"{enc1_out},{enc2_out},{enc3_out}"
 
-    # Bottleneck — V4 has DSConvBlock directly, V1-V3 have BottleneckBlock wrapper
-    has_attn = hasattr(model, "attn1")
+    # Bottleneck — V4 has DSConvBlock directly + attn_blocks, V3 has BottleneckBlock
+    has_attn = hasattr(model, "attn_blocks") and len(model.attn_blocks) > 0
     if has_attn:
-        # V4: bottleneck is a plain DSConvBlock
         bn_out = model.bottleneck.pw1.weight.shape[0]
         meta["bottleneck_type"] = "attention"
-        # Count attention blocks
-        n_blocks = 0
-        i = 1
-        while hasattr(model, f"attn{i}"):
-            n_blocks += 1
-            i += 1
-        meta["n_attention_blocks"] = str(n_blocks)
-        meta["attention_heads"] = str(model.attn1.heads)
+        meta["n_attention_blocks"] = str(len(model.attn_blocks))
+        meta["attention_heads"] = str(model.attn_blocks[0].heads)
     else:
-        # V1/V2/V3: BottleneckBlock with .block submodule
         bn_out = model.bottleneck.block.pw1.weight.shape[0]
         meta["bottleneck_type"] = "se"
         meta["n_attention_blocks"] = "0"
@@ -335,6 +327,13 @@ def detect_manga_meta(model: torch.nn.Module) -> dict[str, str]:
 
     # Skip projections (V4)
     meta["has_skip_proj"] = "1" if hasattr(model, "skip3_proj") else "0"
+
+    # Style tokens (V4)
+    if hasattr(model, "style_tokens"):
+        meta["n_styles"] = str(model.style_tokens.shape[0])
+        meta["has_adaln"] = "1"
+    else:
+        meta["has_adaln"] = "0"
 
     return meta
 
