@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 
-from model import MangaNet, MangaNetV2, MangaNetV3, MangaNetV4
+from model import MangaNetV3, MangaNetV4
 
 
 def load_and_preprocess(path: str, size: int = 0) -> tuple[torch.Tensor, tuple[int, int]]:
@@ -45,19 +45,15 @@ def main():
     parser.add_argument("--model", default="models/manga.pt", help="Model checkpoint")
     parser.add_argument("--output", "-o", default="/tmp/manga_infer.png", help="Output path")
     parser.add_argument("--size", type=int, default=0, help="Processing size (0=native resolution)")
-    parser.add_argument("--model-type", choices=["manga", "manga-v2", "manga-v3", "manga-v4"],
-                        default="manga", help="Model architecture")
+    parser.add_argument("--model-type", choices=["manga-v3", "manga-v4"],
+                        default="manga-v4", help="Model architecture")
     parser.add_argument("--compare", action="store_true", help="Side-by-side input|output")
     args = parser.parse_args()
 
     if args.model_type == "manga-v4":
         model = MangaNetV4()
-    elif args.model_type == "manga-v3":
-        model = MangaNetV3()
-    elif args.model_type == "manga-v2":
-        model = MangaNetV2()
     else:
-        model = MangaNet()
+        model = MangaNetV3()
 
     ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
     model.load_state_dict(ckpt)
@@ -65,7 +61,7 @@ def main():
     print(f"Loaded {args.model} ({args.model_type})")
 
     inp, orig_hw = load_and_preprocess(args.image, args.size)
-    decomposed = args.model_type in ("manga-v2", "manga-v3", "manga-v4")
+    decomposed = True  # V3/V4 always have decomposed head
 
     with torch.no_grad():
         if decomposed:

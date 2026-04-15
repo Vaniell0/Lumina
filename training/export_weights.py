@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 import numpy as np
 
-from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNet, MangaNetV2, MangaNetV3, MangaNetV4
+from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNetV3, MangaNetV4
 
 
 LMW_MAGIC = 0x004D4C57   # "LMW\0" little-endian
@@ -182,60 +182,7 @@ def _build_pixelart_key_map() -> dict:
 STYLE_KEY_MAP = _build_style_key_map()
 SEGMENTER_KEY_MAP = _build_segmenter_key_map()
 CHARGRID_KEY_MAP = _build_chargrid_key_map()
-def _build_manga_key_map() -> dict:
-    """MangaNet key map — DSUNetSE with channels 24/48/96/128."""
-    m = {}
-    # Encoder blocks (all have projection)
-    m.update(_dsconv_block_keys("enc1", "enc1", has_proj=True))    # 3→24
-    m.update(_dsconv_block_keys("enc2", "enc2", has_proj=True))    # 24→48
-    m.update(_dsconv_block_keys("enc3", "enc3", has_proj=True))    # 48→96
-    # Bottleneck (DSConvBlock + SE)
-    m.update(_dsconv_block_keys("bottleneck.block", "bottleneck", has_proj=True))  # 96→128
-    # SE block
-    m.update({
-        "bottleneck.se.fc1.weight": "se.fc1.weight",
-        "bottleneck.se.fc1.bias":   "se.fc1.bias",
-        "bottleneck.se.fc2.weight": "se.fc2.weight",
-        "bottleneck.se.fc2.bias":   "se.fc2.bias",
-    })
-    # Decoder reduce convs + DSConvBlocks
-    m.update({
-        "dec3_reduce.weight":             "dec3.reduce.weight",
-        "dec3_reduce.bias":               "dec3.reduce.bias",
-        "dec3_reduce_bn.weight":          "dec3.reduce_bn.weight",
-        "dec3_reduce_bn.bias":            "dec3.reduce_bn.bias",
-        "dec3_reduce_bn.running_mean":    "dec3.reduce_bn.running_mean",
-        "dec3_reduce_bn.running_var":     "dec3.reduce_bn.running_var",
-    })
-    m.update(_dsconv_block_keys("dec3", "dec3", has_proj=False))   # 96→96
-    m.update({
-        "dec2_reduce.weight":             "dec2.reduce.weight",
-        "dec2_reduce.bias":               "dec2.reduce.bias",
-        "dec2_reduce_bn.weight":          "dec2.reduce_bn.weight",
-        "dec2_reduce_bn.bias":            "dec2.reduce_bn.bias",
-        "dec2_reduce_bn.running_mean":    "dec2.reduce_bn.running_mean",
-        "dec2_reduce_bn.running_var":     "dec2.reduce_bn.running_var",
-    })
-    m.update(_dsconv_block_keys("dec2", "dec2", has_proj=False))   # 48→48
-    m.update({
-        "dec1_reduce.weight":             "dec1.reduce.weight",
-        "dec1_reduce.bias":               "dec1.reduce.bias",
-        "dec1_reduce_bn.weight":          "dec1.reduce_bn.weight",
-        "dec1_reduce_bn.bias":            "dec1.reduce_bn.bias",
-        "dec1_reduce_bn.running_mean":    "dec1.reduce_bn.running_mean",
-        "dec1_reduce_bn.running_var":     "dec1.reduce_bn.running_var",
-    })
-    m.update(_dsconv_block_keys("dec1", "dec1", has_proj=False))   # 24→24
-    # Output head
-    m.update({
-        "head.0.weight": "head.conv.weight",
-        "head.0.bias":   "head.conv.bias",
-    })
-    return m
-
-
 PIXELART_KEY_MAP = _build_pixelart_key_map()
-MANGA_KEY_MAP = _build_manga_key_map()
 
 
 def _sft_keys(pt_prefix: str, lmw_prefix: str) -> dict:
@@ -246,82 +193,6 @@ def _sft_keys(pt_prefix: str, lmw_prefix: str) -> dict:
         f"{pt_prefix}.beta_conv.weight":  f"{lmw_prefix}.beta_conv.weight",
         f"{pt_prefix}.beta_conv.bias":    f"{lmw_prefix}.beta_conv.bias",
     }
-
-
-def _build_manga_v2_key_map() -> dict:
-    """MangaNetV2 key map — SFT decoder + texture inject + decomposed head."""
-    m = {}
-    # Encoder (identical to MangaNet)
-    m.update(_dsconv_block_keys("enc1", "enc1", has_proj=True))    # 3→24
-    m.update(_dsconv_block_keys("enc2", "enc2", has_proj=True))    # 24→48
-    m.update(_dsconv_block_keys("enc3", "enc3", has_proj=True))    # 48→96
-
-    # Bottleneck + SE
-    m.update(_dsconv_block_keys("bottleneck.block", "bottleneck", has_proj=True))  # 96→128
-    m.update({
-        "bottleneck.se.fc1.weight": "se.fc1.weight",
-        "bottleneck.se.fc1.bias":   "se.fc1.bias",
-        "bottleneck.se.fc2.weight": "se.fc2.weight",
-        "bottleneck.se.fc2.bias":   "se.fc2.bias",
-    })
-
-    # Texture injection
-    m.update({
-        "texture.embed":          "texture.embed",
-        "texture.proj.weight":    "texture.proj.weight",
-        "texture.proj.bias":      "texture.proj.bias",
-    })
-
-    # Decoder stage 3: proj + SFT + DSConv
-    m.update({
-        "dec3_proj.weight":             "dec3.proj.weight",
-        "dec3_proj.bias":               "dec3.proj.bias",
-        "dec3_proj_bn.weight":          "dec3.proj_bn.weight",
-        "dec3_proj_bn.bias":            "dec3.proj_bn.bias",
-        "dec3_proj_bn.running_mean":    "dec3.proj_bn.running_mean",
-        "dec3_proj_bn.running_var":     "dec3.proj_bn.running_var",
-    })
-    m.update(_sft_keys("sft3", "sft3"))
-    m.update(_dsconv_block_keys("dec3", "dec3", has_proj=False))
-
-    # Decoder stage 2
-    m.update({
-        "dec2_proj.weight":             "dec2.proj.weight",
-        "dec2_proj.bias":               "dec2.proj.bias",
-        "dec2_proj_bn.weight":          "dec2.proj_bn.weight",
-        "dec2_proj_bn.bias":            "dec2.proj_bn.bias",
-        "dec2_proj_bn.running_mean":    "dec2.proj_bn.running_mean",
-        "dec2_proj_bn.running_var":     "dec2.proj_bn.running_var",
-    })
-    m.update(_sft_keys("sft2", "sft2"))
-    m.update(_dsconv_block_keys("dec2", "dec2", has_proj=False))
-
-    # Decoder stage 1
-    m.update({
-        "dec1_proj.weight":             "dec1.proj.weight",
-        "dec1_proj.bias":               "dec1.proj.bias",
-        "dec1_proj_bn.weight":          "dec1.proj_bn.weight",
-        "dec1_proj_bn.bias":            "dec1.proj_bn.bias",
-        "dec1_proj_bn.running_mean":    "dec1.proj_bn.running_mean",
-        "dec1_proj_bn.running_var":     "dec1.proj_bn.running_var",
-    })
-    m.update(_sft_keys("sft1", "sft1"))
-    m.update(_dsconv_block_keys("dec1", "dec1", has_proj=False))
-
-    # Decomposed head
-    m.update({
-        "head.line_conv.weight":     "head.line_conv.weight",
-        "head.line_conv.bias":       "head.line_conv.bias",
-        "head.tone_conv.weight":     "head.tone_conv.weight",
-        "head.tone_conv.bias":       "head.tone_conv.bias",
-        "head.line_act.bias":        "head.line_act.bias",
-        "head.line_act.log_temp":    "head.line_act.log_temp",
-    })
-
-    return m
-
-
-MANGA_V2_KEY_MAP = _build_manga_v2_key_map()
 
 
 def _se_keys(pt_prefix: str, lmw_prefix: str) -> dict:
@@ -406,7 +277,7 @@ MANGA_V3_KEY_MAP = _build_manga_v3_key_map()
 
 
 def detect_manga_meta(model: torch.nn.Module) -> dict[str, str]:
-    """Auto-detect metadata from a MangaNet/V2/V3/V4 model structure."""
+    """Auto-detect metadata from a MangaNetV3/V4 model structure."""
     meta = {"model_family": "manga"}
 
     # Sobel input → 4ch
@@ -557,7 +428,7 @@ def write_lmw(state_dict: dict, key_map: dict, output_path: str):
 def main():
     parser = argparse.ArgumentParser(description="Export PyTorch weights to .lmw")
     parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
-    parser.add_argument("--model-type", choices=["style", "segmenter", "chargrid", "pixelart", "manga", "manga-v2", "manga-v3", "manga-v4"], default="style")
+    parser.add_argument("--model-type", choices=["style", "segmenter", "chargrid", "pixelart", "manga-v3", "manga-v4"], default="style")
     parser.add_argument("--format", choices=["v1", "v2"], default="v1",
                         help="LMW format version (v2 = self-describing with metadata)")
     parser.add_argument("--out-channels", type=int, default=3,
@@ -578,10 +449,6 @@ def main():
             model = MangaNetV4()
         elif args.model_type == "manga-v3":
             model = MangaNetV3()
-        elif args.model_type == "manga-v2":
-            model = MangaNetV2()
-        elif args.model_type == "manga":
-            model = MangaNet()
         else:
             print(f"Error: --format v2 currently only supports manga model types")
             return
@@ -599,10 +466,6 @@ def main():
             key_map = PIXELART_KEY_MAP
         elif args.model_type == "manga-v3":
             key_map = MANGA_V3_KEY_MAP
-        elif args.model_type == "manga-v2":
-            key_map = MANGA_V2_KEY_MAP
-        elif args.model_type == "manga":
-            key_map = MANGA_KEY_MAP
         else:
             key_map = STYLE_KEY_MAP
 

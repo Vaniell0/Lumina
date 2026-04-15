@@ -325,82 +325,6 @@ class DecomposedHead(nn.Module):
         return gray.expand(-1, 3, -1, -1), line, tone
 
 
-class MangaNet(nn.Module):
-    """
-    DSUNetSE with scalable channels for manga style.
-
-    width=1.0 → channels [24, 48, 96, 128] → ~141K params (full)
-    width=0.5 → channels [12, 24, 48, 64]  → ~36K params (fast ablation)
-
-    Input:  (B, 3, 256, 256)
-    Output: (B, out_channels, 256, 256)
-    """
-
-    def __init__(self, out_channels: int = 3, width: float = 1.0):
-        super().__init__()
-        self.out_channels = out_channels
-        self.width = width
-        c = [int(x * width) for x in [24, 48, 96, 128]]
-
-        # Encoder
-        self.enc1 = DSConvBlock(3, c[0])
-        self.enc2 = DSConvBlock(c[0], c[1])
-        self.enc3 = DSConvBlock(c[1], c[2])
-        self.pool = nn.MaxPool2d(2, 2)
-
-        # Bottleneck
-        self.bottleneck = BottleneckBlock(c[2], c[3], se_reduction=4)
-
-        # Decoder
-        self.dec3_reduce = nn.Conv2d(c[3] + c[2], c[2], 1, bias=True)
-        self.dec3_reduce_bn = nn.BatchNorm2d(c[2])
-        self.dec3 = DSConvBlock(c[2], c[2])
-
-        self.dec2_reduce = nn.Conv2d(c[2] + c[1], c[1], 1, bias=True)
-        self.dec2_reduce_bn = nn.BatchNorm2d(c[1])
-        self.dec2 = DSConvBlock(c[1], c[1])
-
-        self.dec1_reduce = nn.Conv2d(c[1] + c[0], c[0], 1, bias=True)
-        self.dec1_reduce_bn = nn.BatchNorm2d(c[0])
-        self.dec1 = DSConvBlock(c[0], c[0])
-
-        self.up = nn.Upsample(scale_factor=2, mode="nearest")
-        self.relu = nn.ReLU(inplace=True)
-
-        # Learnable skip gates — control how much encoder info passes through
-        self.skip_gate3 = nn.Parameter(torch.ones(1, c[2], 1, 1))
-        self.skip_gate2 = nn.Parameter(torch.ones(1, c[1], 1, 1))
-        self.skip_gate1 = nn.Parameter(torch.ones(1, c[0], 1, 1))
-
-        # Output head — SoftThreshold instead of plain Sigmoid
-        self.head_conv = nn.Conv2d(c[0], out_channels, 1, bias=True)
-        self.head_act = SoftThreshold(out_channels)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Encoder
-        e1 = self.enc1(x)                    # 256×256×24
-        e2 = self.enc2(self.pool(e1))        # 128×128×48
-        e3 = self.enc3(self.pool(e2))        # 64×64×96
-
-        # Bottleneck
-        b = self.bottleneck(self.pool(e3))   # 32×32×128
-
-        # Decoder with gated skip connections
-        u3 = torch.cat([self.up(b), e3 * self.skip_gate3.sigmoid()], dim=1)
-        d3 = self.relu(self.dec3_reduce_bn(self.dec3_reduce(u3)))
-        d3 = self.dec3(d3)                                 # 64×64×96
-
-        u2 = torch.cat([self.up(d3), e2 * self.skip_gate2.sigmoid()], dim=1)
-        d2 = self.relu(self.dec2_reduce_bn(self.dec2_reduce(u2)))
-        d2 = self.dec2(d2)                                 # 128×128×48
-
-        u1 = torch.cat([self.up(d2), e1 * self.skip_gate1.sigmoid()], dim=1)
-        d1 = self.relu(self.dec1_reduce_bn(self.dec1_reduce(u1)))
-        d1 = self.dec1(d1)                                 # 256×256×24
-
-        return self.head_act(self.head_conv(d1))
-
-
 class DilatedDSConv(nn.Module):
     """Single depthwise-separable conv with dilation for expanded receptive field.
 
@@ -686,84 +610,6 @@ class MangaNetV4(nn.Module):
         return self.head(d1)  # (output_3ch, line_mask, tone_map)
 
 
-class MangaNetV2(nn.Module):
-    """
-    MangaNet with SFT skip connections, texture injection, and decomposed head.
-
-    Encoder: identical to MangaNet (3→24→48→96)
-    Bottleneck: 96→128 + SE + TextureInject
-    Decoder: proj conv1x1 + BN + SFT modulation + DSConvBlock (no concat)
-    Head: DecomposedHead (line_mask + tone_map → grayscale)
-
-    ~163K params (budget 200K)
-    """
-
-    def __init__(self, width: float = 1.0):
-        super().__init__()
-        self.width = width
-        c = [int(x * width) for x in [24, 48, 96, 128]]
-
-        # Encoder (identical to MangaNet)
-        self.enc1 = DSConvBlock(3, c[0])
-        self.enc2 = DSConvBlock(c[0], c[1])
-        self.enc3 = DSConvBlock(c[1], c[2])
-        self.pool = nn.MaxPool2d(2, 2)
-
-        # Bottleneck + SE + Texture
-        self.bottleneck = BottleneckBlock(c[2], c[3], se_reduction=4)
-        self.texture = TextureInject(n_tex=8, spatial=32, out_ch=c[3])
-
-        # Decoder with SFT modulation (no concat skip connections)
-        # Stage 3: 128→96
-        self.dec3_proj = nn.Conv2d(c[3], c[2], 1, bias=True)
-        self.dec3_proj_bn = nn.BatchNorm2d(c[2])
-        self.sft3 = SFTBlock(c[2])
-        self.dec3 = DSConvBlock(c[2], c[2])
-
-        # Stage 2: 96→48
-        self.dec2_proj = nn.Conv2d(c[2], c[1], 1, bias=True)
-        self.dec2_proj_bn = nn.BatchNorm2d(c[1])
-        self.sft2 = SFTBlock(c[1])
-        self.dec2 = DSConvBlock(c[1], c[1])
-
-        # Stage 1: 48→24
-        self.dec1_proj = nn.Conv2d(c[1], c[0], 1, bias=True)
-        self.dec1_proj_bn = nn.BatchNorm2d(c[0])
-        self.sft1 = SFTBlock(c[0])
-        self.dec1 = DSConvBlock(c[0], c[0])
-
-        self.up = nn.Upsample(scale_factor=2, mode="nearest")
-        self.relu = nn.ReLU(inplace=True)
-
-        # Decomposed head
-        self.head = DecomposedHead(in_ch=c[0])
-
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Encoder
-        e1 = self.enc1(x)                    # 256×256×24
-        e2 = self.enc2(self.pool(e1))        # 128×128×48
-        e3 = self.enc3(self.pool(e2))        # 64×64×96
-
-        # Bottleneck + texture injection
-        b = self.bottleneck(self.pool(e3))   # 32×32×128
-        b = self.texture(b)                  # 32×32×128
-
-        # Decoder with SFT modulation
-        d3 = self.relu(self.dec3_proj_bn(self.dec3_proj(self.up(b))))  # 64×64×96
-        d3 = self.sft3(d3, e3)                                        # modulate
-        d3 = self.dec3(d3)                                             # 64×64×96
-
-        d2 = self.relu(self.dec2_proj_bn(self.dec2_proj(self.up(d3)))) # 128×128×48
-        d2 = self.sft2(d2, e2)                                        # modulate
-        d2 = self.dec2(d2)                                             # 128×128×48
-
-        d1 = self.relu(self.dec1_proj_bn(self.dec1_proj(self.up(d2)))) # 256×256×24
-        d1 = self.sft1(d1, e1)                                        # modulate
-        d1 = self.dec1(d1)                                             # 256×256×24
-
-        return self.head(d1)  # (output_3ch, line_mask, tone_map)
-
-
 def count_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
@@ -787,21 +633,7 @@ if __name__ == "__main__":
     for k, v in out.items():
         print(f"  {k}: {v.shape}")
 
-    mg = MangaNet()
-    print(f"MangaNet (w=1.0) params: {count_params(mg):,}")
     x256 = torch.randn(1, 3, 256, 256)
-    y = mg(x256)
-    print(f"MangaNet output: {y.shape}")
-
-    mg_half = MangaNet(width=0.5)
-    print(f"MangaNet (w=0.5) params: {count_params(mg_half):,}")
-    y = mg_half(x256)
-    print(f"MangaNet w=0.5 output: {y.shape}")
-
-    mg2 = MangaNetV2()
-    print(f"MangaNetV2 params: {count_params(mg2):,}")
-    out, line, tone = mg2(x256)
-    print(f"MangaNetV2 output: {out.shape}, line: {line.shape}, tone: {tone.shape}")
 
     mg3 = MangaNetV3()
     print(f"MangaNetV3 params: {count_params(mg3):,}")
