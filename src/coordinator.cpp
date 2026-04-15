@@ -80,24 +80,6 @@ Coordinator::Coordinator(const std::filesystem::path& models_dir)
         }
     }
 
-    // Fallback: legacy manga models
-    if (!m_manga_unified) {
-        auto mg_v2_path = models_dir / "manga_v2.lmw";
-        if (std::filesystem::exists(mg_v2_path)) {
-            m_manga_v2 = std::make_unique<neural::MangaModelV2>(mg_v2_path);
-            if (!m_manga_v2->valid()) {
-                m_manga_v2.reset();
-            }
-        }
-        auto mg_path = models_dir / "manga.lmw";
-        if (std::filesystem::exists(mg_path)) {
-            m_manga = std::make_unique<neural::MangaModel>(mg_path);
-            if (!m_manga->valid()) {
-                m_manga.reset();
-            }
-        }
-    }
-
     auto loaded = loaded_styles();
     spdlog::info("Coordinator: loaded {} models, segmenter: {}, chargrid: {}, manga: {}",
                  loaded.size(), has_segmenter() ? "yes" : "no",
@@ -119,7 +101,7 @@ bool Coordinator::has_chargrid() const {
 }
 
 bool Coordinator::has_manga() const {
-    return m_manga_unified != nullptr || m_manga_v2 != nullptr || m_manga != nullptr;
+    return m_manga_unified != nullptr;
 }
 
 std::vector<std::string> Coordinator::loaded_styles() const {
@@ -472,12 +454,7 @@ Scene Coordinator::render_manga(const cv::Mat& image,
     cv::resize(image, resized, cv::Size(w, h), 0, 0, cv::INTER_AREA);
     auto input = neural::Tensor::from_cv(resized);
 
-    // Prefer unified > V2 > V1
-    neural::Tensor output = m_manga_unified
-        ? m_manga_unified->forward(input)
-        : m_manga_v2
-            ? m_manga_v2->forward(input)
-            : m_manga->forward(input);
+    auto output = m_manga_unified->forward(input);
     cv::Mat output_mat = output.to_cv();
 
     // Vectorize neural raster → SVG primitives
@@ -498,11 +475,7 @@ cv::Mat Coordinator::render_manga_raster(const cv::Mat& image) const {
     cv::Mat resized;
     cv::resize(image, resized, cv::Size(w, h), 0, 0, cv::INTER_AREA);
     auto input = neural::Tensor::from_cv(resized);
-    auto output = m_manga_unified
-        ? m_manga_unified->forward(input)
-        : m_manga_v2
-            ? m_manga_v2->forward(input)
-            : m_manga->forward(input);
+    auto output = m_manga_unified->forward(input);
     return output.to_cv();
 }
 

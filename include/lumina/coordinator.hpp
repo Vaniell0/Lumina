@@ -53,8 +53,6 @@ private:
     std::array<std::unique_ptr<neural::Model>, NUM_STYLES> m_style_models;
     std::unique_ptr<neural::Segmenter> m_segmenter;
     std::unique_ptr<neural::CharGridModel> m_chargrid;
-    std::unique_ptr<neural::MangaModel> m_manga;
-    std::unique_ptr<neural::MangaModelV2> m_manga_v2;
     std::unique_ptr<neural::MangaModelUnified> m_manga_unified;
     Compositor m_compositor;
 

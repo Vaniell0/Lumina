@@ -229,137 +229,19 @@ private:
     Conv1x1Weights m_detail_head;   // 64→1
 };
 
-// ── MangaModel (~120K params) ───────────────────────────────
-//
-// DSUNetSE with wider channels (24/48/96/128) for manga style.
-// Resolution 256×256 for fine ink lines.
-//
-// Encoder: 3→24→48→96, MaxPool2d between
-// Bottleneck: 96→128 + SE(r=4)
-// Decoder: skip connections, 128→96→48→24
-// Head: Conv1x1(24→3) + Sigmoid
-//
-// Input:  256×256×3 (RGB float [0,1])
-// Output: 256×256×3 (float [0,1])
-
-class MangaModel {
-public:
-    explicit MangaModel(const std::filesystem::path& weights_path);
-
-    Tensor forward(const Tensor& input) const;
-
-    bool valid() const { return m_loaded; }
-
-private:
-    Tensor dsconv_block(const Tensor& x, const DSConvBlockWeights& w) const;
-    Tensor se_block(const Tensor& x, const SEWeights& w) const;
-
-    bool m_loaded = false;
-
-    // Encoder
-    DSConvBlockWeights m_enc1;  // 3→24
-    DSConvBlockWeights m_enc2;  // 24→48
-    DSConvBlockWeights m_enc3;  // 48→96
-
-    // Bottleneck
-    DSConvBlockWeights m_bottleneck;  // 96→128
-    SEWeights          m_se;          // SE(128, r=4)
-
-    // Decoder
-    Conv1x1Weights     m_dec3_reduce;     // 224→96
-    BNWeights          m_dec3_reduce_bn;
-    DSConvBlockWeights m_dec3;            // 96→96
-
-    Conv1x1Weights     m_dec2_reduce;     // 144→48
-    BNWeights          m_dec2_reduce_bn;
-    DSConvBlockWeights m_dec2;            // 48→48
-
-    Conv1x1Weights     m_dec1_reduce;     // 72→24
-    BNWeights          m_dec1_reduce_bn;
-    DSConvBlockWeights m_dec1;            // 24→24
-
-    // Output head
-    Conv1x1Weights m_head_conv;  // 24→3
-};
-
-// ── SFT weights (for MangaModelV2 decoder) ────────────────────
+// ── SFT weights (for decoder) ─────────────────────────────────
 
 struct SFTWeights {
     Conv1x1Weights gamma_conv;  // ch→ch
     Conv1x1Weights beta_conv;   // ch→ch
 };
 
-// ── MangaModelV2 (~163K params) ───────────────────────────────
-//
-// MangaNet with:
-//   1. SFT skip connections (encoder modulates decoder, no concat)
-//   2. Texture injection in bottleneck (learnable 8×32×32 bank)
-//   3. Decomposed head: line_mask + tone_map → grayscale
-//
-// Encoder: 3→24→48→96, MaxPool2d between
-// Bottleneck: 96→128 + SE(r=4) + TextureInject(8→128)
-// Decoder: proj + SFT + DSConv (×3 stages)
-// Head: line conv1x1(24→1) + SoftThreshold, tone conv1x1(24→1) + Sigmoid
-//       gray = (1 - line) * tone → expand to 3ch
-//
-// Input:  256×256×3 (RGB float [0,1])
-// Output: 256×256×3 (float [0,1])
+// ── MangaV2Output — decomposed output from manga models ──────
 
 struct MangaV2Output {
     Tensor image;      // 3 × H × W (composited grayscale as RGB)
     Tensor line_mask;  // 1 × H × W
     Tensor tone_map;   // 1 × H × W
-};
-
-class MangaModelV2 {
-public:
-    explicit MangaModelV2(const std::filesystem::path& weights_path);
-
-    Tensor forward(const Tensor& input) const;
-    MangaV2Output forward_decomposed(const Tensor& input) const;
-
-    bool valid() const { return m_loaded; }
-
-private:
-    Tensor dsconv_block(const Tensor& x, const DSConvBlockWeights& w) const;
-    Tensor se_block(const Tensor& x, const SEWeights& w) const;
-    Tensor sft_modulate(const Tensor& dec, const Tensor& enc, const SFTWeights& w) const;
-
-    bool m_loaded = false;
-
-    // Encoder (identical to MangaModel)
-    DSConvBlockWeights m_enc1;  // 3→24
-    DSConvBlockWeights m_enc2;  // 24→48
-    DSConvBlockWeights m_enc3;  // 48→96
-
-    // Bottleneck + SE + texture
-    DSConvBlockWeights m_bottleneck;  // 96→128
-    SEWeights          m_se;          // SE(128, r=4)
-    Tensor             m_texture_embed;  // 8×32×32
-    Conv1x1Weights     m_texture_proj;   // 8→128
-
-    // Decoder: proj + SFT + DSConv (×3 stages)
-    Conv1x1Weights     m_dec3_proj;      // 128→96
-    BNWeights          m_dec3_proj_bn;
-    SFTWeights         m_sft3;
-    DSConvBlockWeights m_dec3;           // 96→96
-
-    Conv1x1Weights     m_dec2_proj;      // 96→48
-    BNWeights          m_dec2_proj_bn;
-    SFTWeights         m_sft2;
-    DSConvBlockWeights m_dec2;           // 48→48
-
-    Conv1x1Weights     m_dec1_proj;      // 48→24
-    BNWeights          m_dec1_proj_bn;
-    SFTWeights         m_sft1;
-    DSConvBlockWeights m_dec1;           // 24→24
-
-    // Decomposed head
-    Conv1x1Weights m_line_conv;   // 24→1
-    Conv1x1Weights m_tone_conv;   // 24→1
-    // SoftThreshold params for line activation
-    float m_line_bias = 0.0f;
-    float m_line_log_temp = 0.0f;
 };
 
 // ── DilatedDSConv weights ────────────────────────────────────
