@@ -19,11 +19,13 @@ from pathlib import Path
 import torch
 import numpy as np
 
-from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNet, MangaNetV2, MangaNetV3
+from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNet, MangaNetV2, MangaNetV3, MangaNetV4
 
 
 LMW_MAGIC = 0x004D4C57   # "LMW\0" little-endian
-LMW_VERSION = 1
+LMW_VERSION_1 = 1
+LMW_VERSION_2 = 2
+LMW_VERSION = LMW_VERSION_1  # default for write_lmw()
 
 
 def _dsconv_block_keys(pt_prefix: str, lmw_prefix: str, has_proj: bool) -> dict:
@@ -403,6 +405,120 @@ def _build_manga_v3_key_map() -> dict:
 MANGA_V3_KEY_MAP = _build_manga_v3_key_map()
 
 
+def detect_manga_meta(model: torch.nn.Module) -> dict[str, str]:
+    """Auto-detect metadata from a MangaNet/V2/V3/V4 model structure."""
+    meta = {"model_family": "manga"}
+
+    # Sobel input → 4ch
+    has_sobel = hasattr(model, 'sobel_input') and callable(model.sobel_input)
+    meta["sobel_input"] = "1" if has_sobel else "0"
+    meta["in_channels"] = "4" if has_sobel else "3"
+
+    # Encoder SE blocks
+    meta["has_se_encoder"] = "1" if hasattr(model, "enc2_se") else "0"
+
+    # Dilated conv
+    meta["has_dilated"] = "1" if hasattr(model, "dilated") else "0"
+    if hasattr(model, "dilated") and hasattr(model.dilated, "dw"):
+        dilation = model.dilated.dw.dilation
+        meta["dilated_rate"] = str(dilation[0] if isinstance(dilation, tuple) else dilation)
+    else:
+        meta["dilated_rate"] = "2"
+
+    # Decoder type: SFT vs concat
+    meta["decoder_type"] = "sft" if hasattr(model, "sft1") else "concat"
+
+    # Texture injection
+    meta["has_texture"] = "1" if hasattr(model, "texture") else "0"
+
+    # Head type
+    has_decomposed = hasattr(model, "head") and hasattr(model.head, "line_conv")
+    meta["head_type"] = "decomposed" if has_decomposed else "sigmoid"
+
+    # Encoder channel sizes from weights
+    enc1_out = model.enc1.pw1.weight.shape[0]
+    enc2_out = model.enc2.pw1.weight.shape[0]
+    enc3_out = model.enc3.pw1.weight.shape[0]
+    meta["encoder_channels"] = f"{enc1_out},{enc2_out},{enc3_out}"
+
+    # Bottleneck — V4 has DSConvBlock directly, V1-V3 have BottleneckBlock wrapper
+    has_attn = hasattr(model, "attn1")
+    if has_attn:
+        # V4: bottleneck is a plain DSConvBlock
+        bn_out = model.bottleneck.pw1.weight.shape[0]
+        meta["bottleneck_type"] = "attention"
+        # Count attention blocks
+        n_blocks = 0
+        i = 1
+        while hasattr(model, f"attn{i}"):
+            n_blocks += 1
+            i += 1
+        meta["n_attention_blocks"] = str(n_blocks)
+        meta["attention_heads"] = str(model.attn1.heads)
+    else:
+        # V1/V2/V3: BottleneckBlock with .block submodule
+        bn_out = model.bottleneck.block.pw1.weight.shape[0]
+        meta["bottleneck_type"] = "se"
+        meta["n_attention_blocks"] = "0"
+    meta["bottleneck_channels"] = str(bn_out)
+
+    # Skip projections (V4)
+    meta["has_skip_proj"] = "1" if hasattr(model, "skip3_proj") else "0"
+
+    return meta
+
+
+def write_lmw_v2(model: torch.nn.Module, output_path: str, meta: dict[str, str]):
+    """Write PyTorch model to .lmw v2 format with metadata.
+
+    All state_dict tensors are written directly with PyTorch names (no key remapping).
+    """
+    state = model.state_dict()
+    layers = []
+    for name, tensor in state.items():
+        # Skip num_batches_tracked from BatchNorm
+        if "num_batches_tracked" in name:
+            continue
+        arr = tensor.cpu().numpy().astype(np.float32)
+        layers.append((name, arr))
+
+    with open(output_path, "wb") as f:
+        # Header
+        f.write(struct.pack("<I", LMW_MAGIC))
+        f.write(struct.pack("<I", LMW_VERSION_2))
+
+        # Metadata
+        f.write(struct.pack("<I", len(meta)))
+        for key, val in meta.items():
+            key_bytes = key.encode("utf-8")
+            val_bytes = val.encode("utf-8")
+            f.write(struct.pack("<I", len(key_bytes)))
+            f.write(key_bytes)
+            f.write(struct.pack("<I", len(val_bytes)))
+            f.write(val_bytes)
+
+        # Layers
+        f.write(struct.pack("<I", len(layers)))
+        for name, tensor in layers:
+            name_bytes = name.encode("utf-8")
+            f.write(struct.pack("<I", len(name_bytes)))
+            f.write(name_bytes)
+
+            shape = tensor.shape
+            f.write(struct.pack("<I", len(shape)))
+            for d in shape:
+                f.write(struct.pack("<I", d))
+
+            f.write(tensor.tobytes())
+
+    total_params = sum(t.size for _, t in layers)
+    total_bytes = Path(output_path).stat().st_size
+    print(f"Exported v2: {len(layers)} layers, {total_params:,} parameters, "
+          f"{len(meta)} metadata entries, {total_bytes:,} bytes → {output_path}")
+    for k, v in meta.items():
+        print(f"  {k}: {v}")
+
+
 def write_lmw(state_dict: dict, key_map: dict, output_path: str):
     """Write a PyTorch state_dict to .lmw binary format."""
     # Filter and remap keys
@@ -441,35 +557,56 @@ def write_lmw(state_dict: dict, key_map: dict, output_path: str):
 def main():
     parser = argparse.ArgumentParser(description="Export PyTorch weights to .lmw")
     parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
-    parser.add_argument("--model-type", choices=["style", "segmenter", "chargrid", "pixelart", "manga", "manga-v2", "manga-v3"], default="style")
+    parser.add_argument("--model-type", choices=["style", "segmenter", "chargrid", "pixelart", "manga", "manga-v2", "manga-v3", "manga-v4"], default="style")
+    parser.add_argument("--format", choices=["v1", "v2"], default="v1",
+                        help="LMW format version (v2 = self-describing with metadata)")
     parser.add_argument("--out-channels", type=int, default=3,
                         help="Output channels for style model (default: 3)")
     parser.add_argument("--output", required=True, help="Output .lmw file path")
     args = parser.parse_args()
+
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
 
     # Load checkpoint
     state_dict = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     print(f"Loaded checkpoint: {args.checkpoint}")
     print(f"Keys: {len(state_dict)}")
 
-    # Select key map
-    if args.model_type == "segmenter":
-        key_map = SEGMENTER_KEY_MAP
-    elif args.model_type == "chargrid":
-        key_map = CHARGRID_KEY_MAP
-    elif args.model_type == "pixelart":
-        key_map = PIXELART_KEY_MAP
-    elif args.model_type == "manga-v3":
-        key_map = MANGA_V3_KEY_MAP
-    elif args.model_type == "manga-v2":
-        key_map = MANGA_V2_KEY_MAP
-    elif args.model_type == "manga":
-        key_map = MANGA_KEY_MAP
+    if args.format == "v2":
+        # v2: instantiate model, load weights, auto-detect metadata, export all
+        if args.model_type == "manga-v4":
+            model = MangaNetV4()
+        elif args.model_type == "manga-v3":
+            model = MangaNetV3()
+        elif args.model_type == "manga-v2":
+            model = MangaNetV2()
+        elif args.model_type == "manga":
+            model = MangaNet()
+        else:
+            print(f"Error: --format v2 currently only supports manga model types")
+            return
+        model.load_state_dict(state_dict)
+        model.eval()
+        meta = detect_manga_meta(model)
+        write_lmw_v2(model, args.output, meta)
     else:
-        key_map = STYLE_KEY_MAP
+        # v1: classic key-map export
+        if args.model_type == "segmenter":
+            key_map = SEGMENTER_KEY_MAP
+        elif args.model_type == "chargrid":
+            key_map = CHARGRID_KEY_MAP
+        elif args.model_type == "pixelart":
+            key_map = PIXELART_KEY_MAP
+        elif args.model_type == "manga-v3":
+            key_map = MANGA_V3_KEY_MAP
+        elif args.model_type == "manga-v2":
+            key_map = MANGA_V2_KEY_MAP
+        elif args.model_type == "manga":
+            key_map = MANGA_KEY_MAP
+        else:
+            key_map = STYLE_KEY_MAP
 
-    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    write_lmw(state_dict, key_map, args.output)
+        write_lmw(state_dict, key_map, args.output)
 
 
 if __name__ == "__main__":

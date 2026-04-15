@@ -25,7 +25,8 @@ namespace lumina::neural {
 //   data:      float32[product(dims)]
 
 constexpr uint32_t LMW_MAGIC   = 0x004D4C57; // "LMW\0" little-endian
-constexpr uint32_t LMW_VERSION = 1;
+constexpr uint32_t LMW_VERSION_1 = 1;
+constexpr uint32_t LMW_VERSION_2 = 2;
 
 struct WeightTensor {
     std::string name;
@@ -37,10 +38,28 @@ struct WeightTensor {
 
 // All named weight tensors from a .lmw file
 struct WeightFile {
+    uint32_t version = 0;
+    std::unordered_map<std::string, std::string> metadata;
     std::unordered_map<std::string, WeightTensor> tensors;
 
-    // Load from disk; throws on error
+    // Load from disk; throws on error. Supports v1 and v2 formats.
     static WeightFile load(const std::filesystem::path& path);
+
+    // Get metadata value with default
+    std::string meta(const std::string& key, const std::string& def = "") const {
+        auto it = metadata.find(key);
+        return it != metadata.end() ? it->second : def;
+    }
+
+    int meta_int(const std::string& key, int def = 0) const {
+        auto it = metadata.find(key);
+        return it != metadata.end() ? std::stoi(it->second) : def;
+    }
+
+    bool meta_bool(const std::string& key, bool def = false) const {
+        auto it = metadata.find(key);
+        return it != metadata.end() ? (it->second == "1") : def;
+    }
 
     // Extract ConvWeights for a named conv layer prefix (e.g. "enc1.conv1")
     // expects: prefix.weight (out_ch, in_ch, 3, 3) and prefix.bias (out_ch)

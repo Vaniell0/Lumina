@@ -23,7 +23,7 @@ from torch.amp import autocast, GradScaler
 from torch.utils.data import DataLoader, random_split
 
 from dataset import LuminaDataset, CharGridDataset, PixelArtDataset, MangaDataset
-from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNet, MangaNetV2, MangaNetV3, count_params
+from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNet, MangaNetV2, MangaNetV3, MangaNetV4, count_params
 from losses import sobel_edges_batch as _sobel_edges_batch
 from losses import weighted_l1 as _weighted_l1
 from losses import binarization_loss as _binarization_loss
@@ -1047,13 +1047,267 @@ def train_manga_v3(args):
     print(f"Checkpoints: {checkpoints_dir}/", flush=True)
 
 
+def train_manga_v4(args):
+    """Train MangaNetV4: hybrid CNN + bottleneck attention.
+
+    Same training loop as V3 but uses MangaNetV4 architecture.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
+    import json
+    from tqdm import tqdm
+    import random as _rnd
+    from torch.utils.data import Subset
+    from metrics import compute_metrics, compute_decomposed_metrics, composite_score_v3
+
+    full_dataset = MangaDataset(args.data_dir, size=args.size)
+    full_size = len(full_dataset)
+    limit = getattr(args, 'limit', 0)
+    resample = limit > 0 and limit < full_size
+
+    train_dataset = MangaDataset(args.data_dir, size=args.size, augment=True)
+    val_dataset = MangaDataset(args.data_dir, size=args.size)
+
+    def _make_loaders():
+        if resample:
+            indices = _rnd.sample(range(full_size), limit)
+        else:
+            indices = list(range(full_size))
+        n_v = max(1, len(indices) // 10)
+        n_t = len(indices) - n_v
+        t_loader = DataLoader(Subset(train_dataset, indices[:n_t]),
+                              batch_size=args.batch_size, shuffle=True,
+                              num_workers=min(2, os.cpu_count() or 1),
+                              pin_memory=True, persistent_workers=False)
+        v_loader = DataLoader(Subset(val_dataset, indices[n_t:]),
+                              batch_size=args.batch_size,
+                              num_workers=min(2, os.cpu_count() or 1),
+                              pin_memory=True, persistent_workers=False)
+        return t_loader, v_loader, n_t, n_v
+
+    train_loader, val_loader, n_train, n_val = _make_loaders()
+    effective = limit if resample else full_size
+    print(f"Dataset: {effective}/{full_size} samples{' (resample each epoch)' if resample else ''}, "
+          f"input size: {args.size}x{args.size}")
+    print(f"Train: {n_train} (augmented), Val: {n_val}")
+
+    model = MangaNetV4().to(device)
+    if args.resume:
+        state = torch.load(args.resume, map_location=device, weights_only=True)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        print(f"Resumed from: {args.resume}")
+        if missing:
+            print(f"  New layers (random init): {missing}")
+    print(f"Model params: {count_params(model):,}")
+
+    output_parent = Path(args.output).parent
+    checkpoints_dir = output_parent / "checkpoints_v4"
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    samples_dir = output_parent / "samples_v4"
+    samples_dir.mkdir(parents=True, exist_ok=True)
+
+    sample_every = getattr(args, 'sample_every', 1)
+
+    l1_loss = nn.L1Loss()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        optimizer, T_0=30, T_mult=2
+    )
+
+    edge_weight = args.edge_weight
+    bin_weight = max(args.bin_weight, 0.3)
+    ffl_weight = args.ffl_weight
+    dark_boost = args.dark_boost
+    line_sup_weight = 0.3
+    tone_smooth_weight = 0.15
+    white_area_weight = 0.2
+
+    use_amp = device.type == "cuda"
+    scaler = GradScaler("cuda", enabled=use_amp)
+
+    best_val_loss = float("inf")
+    best_composite = 0.0
+    patience = 40
+    stale = 0
+    val_every = getattr(args, 'val_every', 1)
+
+    try:
+        for epoch in range(args.epochs):
+            if resample:
+                train_loader, val_loader, n_train, n_val = _make_loaders()
+
+            model.train()
+            train_total = 0.0
+            pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}",
+                        leave=False, unit="batch")
+            for inputs, targets, target_edges in pbar:
+                inputs = inputs.to(device)
+                targets = targets.to(device)
+                target_edges = target_edges.to(device)
+
+                with autocast("cuda", enabled=use_amp):
+                    output, line_mask, tone_map = model(inputs)
+
+                    loss_l1 = _weighted_l1(output, targets, dark_boost=dark_boost)
+                    pred_edges = _sobel_edges_batch(output)
+                    loss_edge = l1_loss(pred_edges, target_edges)
+                    loss_bin = _binarization_loss(line_mask.expand(-1, 3, -1, -1))
+                    loss_line_sup = _line_supervision_loss(line_mask, target_edges)
+                    loss_tone_smooth = _tone_smoothness_loss(tone_map, line_mask)
+                    loss_white = _white_area_loss(tone_map, targets)
+                    loss_ffl = _focal_frequency_loss(output, targets)
+
+                    loss = (loss_l1
+                            + edge_weight * loss_edge
+                            + bin_weight * loss_bin
+                            + line_sup_weight * loss_line_sup
+                            + tone_smooth_weight * loss_tone_smooth
+                            + white_area_weight * loss_white
+                            + ffl_weight * loss_ffl)
+
+                optimizer.zero_grad()
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+
+                train_total += loss.item() * inputs.size(0)
+                pbar.set_postfix(loss=f"{loss.item():.4f}")
+            pbar.close()
+
+            train_total /= n_train
+            scheduler.step()
+
+            cp_path = checkpoints_dir / f"epoch_{epoch+1:03d}.pt"
+            torch.save(model.state_dict(), cp_path)
+
+            run_val = (epoch + 1) % val_every == 0 or epoch == 0
+            if run_val:
+                model.eval()
+                val_total = 0.0
+                all_preds, all_targets = [], []
+                all_lines, all_tones = [], []
+                with torch.no_grad():
+                    for inputs, targets, target_edges in val_loader:
+                        inputs = inputs.to(device)
+                        targets = targets.to(device)
+                        target_edges = target_edges.to(device)
+
+                        with autocast("cuda", enabled=use_amp):
+                            output, line_mask, tone_map = model(inputs)
+                            loss_l1 = _weighted_l1(output, targets, dark_boost=dark_boost)
+                            pred_edges = _sobel_edges_batch(output)
+                            loss_edge = l1_loss(pred_edges, target_edges)
+                            loss_bin = _binarization_loss(line_mask.expand(-1, 3, -1, -1))
+                            loss_line_sup = _line_supervision_loss(line_mask, target_edges)
+                            loss_tone_smooth = _tone_smoothness_loss(tone_map, line_mask)
+                            loss_white = _white_area_loss(tone_map, targets)
+                            loss_ffl = _focal_frequency_loss(output, targets)
+                        val_total += (loss_l1.item()
+                                      + edge_weight * loss_edge.item()
+                                      + bin_weight * loss_bin.item()
+                                      + line_sup_weight * loss_line_sup.item()
+                                      + tone_smooth_weight * loss_tone_smooth.item()
+                                      + white_area_weight * loss_white.item()
+                                      + ffl_weight * loss_ffl.item()) * inputs.size(0)
+
+                        all_preds.append(output.float().cpu())
+                        all_targets.append(targets.float().cpu())
+                        all_lines.append(line_mask.float().cpu())
+                        all_tones.append(tone_map.float().cpu())
+
+                val_total /= n_val
+
+                preds_cat = torch.cat(all_preds)
+                tgts_cat = torch.cat(all_targets)
+                lines_cat = torch.cat(all_lines)
+                tones_cat = torch.cat(all_tones)
+
+                base_m = compute_metrics(preds_cat, tgts_cat)
+                decomp_m = compute_decomposed_metrics(lines_cat, tones_cat, tgts_cat, model)
+                v3_composite = composite_score_v3(base_m, decomp_m)
+
+                epoch_metrics = {
+                    "epoch": epoch + 1,
+                    "train_loss": train_total,
+                    "val_loss": val_total,
+                    "lr": optimizer.param_groups[0]["lr"],
+                    "composite_v3": v3_composite,
+                    "base": base_m.to_dict(),
+                    "decomposed": decomp_m.to_dict(),
+                }
+                metrics_path = checkpoints_dir / f"epoch_{epoch+1:03d}_metrics.json"
+                with open(metrics_path, "w") as f:
+                    json.dump(epoch_metrics, f, indent=2, default=lambda x: float(x))
+            else:
+                val_total = best_val_loss
+                v3_composite = best_composite
+
+            lr = optimizer.param_groups[0]["lr"]
+            val_str = f"val={val_total:.6f}" if run_val else "val=skip"
+            comp_str = f"comp={v3_composite:.4f}" if run_val else ""
+            print(f"Epoch {epoch+1:3d}/{args.epochs}  "
+                  f"train={train_total:.6f}  {val_str}  {comp_str}  lr={lr:.2e}", flush=True)
+
+            if run_val and val_total < best_val_loss:
+                best_val_loss = val_total
+                stale = 0
+                torch.save(model.state_dict(), args.output)
+                print(f"  -> Saved best model (val_loss={val_total:.6f})", flush=True)
+            elif run_val:
+                stale += 1
+                if stale >= patience:
+                    print(f"  Early stopping: no improvement for {patience} epochs", flush=True)
+                    break
+
+            if run_val and v3_composite > best_composite:
+                best_composite = v3_composite
+                best_comp_path = Path(args.output).with_suffix('.best_composite.pt')
+                torch.save(model.state_dict(), best_comp_path)
+                print(f"  -> Best composite: {v3_composite:.4f} -> {best_comp_path}", flush=True)
+
+            if sample_every > 0 and (epoch + 1) % sample_every == 0:
+                model.eval()
+                with torch.no_grad():
+                    sample_in, sample_tgt, _ = next(iter(val_loader))
+                    sample_out, sample_line, sample_tone = model(sample_in.to(device))
+                    sample_out = sample_out.cpu()
+                    sample_line = sample_line.cpu()
+                    sample_tone = sample_tone.cpu()
+                    n_show = min(4, sample_in.size(0))
+
+                    rows = []
+                    for i in range(n_show):
+                        inp_np = (sample_in[i].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+                        out_np = (sample_out[i].clamp(0, 1).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+                        tgt_np = (sample_tgt[i].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+                        line_np = (sample_line[i, 0].clamp(0, 1).numpy() * 255).astype(np.uint8)
+                        line_np = np.stack([line_np] * 3, axis=-1)
+                        tone_np = (sample_tone[i, 0].clamp(0, 1).numpy() * 255).astype(np.uint8)
+                        tone_np = np.stack([tone_np] * 3, axis=-1)
+                        rows.append(np.concatenate([inp_np, out_np, tgt_np, line_np, tone_np], axis=1))
+                    grid = np.concatenate(rows, axis=0)
+                    grid_bgr = cv2.cvtColor(grid, cv2.COLOR_RGB2BGR)
+                    cv2.imwrite(str(samples_dir / f"epoch_{epoch+1:03d}.png"), grid_bgr)
+                    print(f"  -> Sample: {samples_dir}/epoch_{epoch+1:03d}.png", flush=True)
+
+    except KeyboardInterrupt:
+        print(f"\n\nInterrupted at epoch {epoch+1}. Saving current model...", flush=True)
+        torch.save(model.state_dict(), args.output)
+        print(f"Model saved to: {args.output}", flush=True)
+
+    print(f"\nTraining complete. Best val_loss: {best_val_loss:.6f}, Best composite: {best_composite:.4f}", flush=True)
+    print(f"Model saved to: {args.output}", flush=True)
+    print(f"Checkpoints: {checkpoints_dir}/", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train Lumina style models")
     parser.add_argument("--data-dir", required=True, help="Dataset root directory")
     parser.add_argument("--style", default=None,
                         help="Style to train (ascii/mosaic/stipple/hatching/contour/voronoi)")
-    parser.add_argument("--model-type", choices=["style", "chargrid", "pixelart", "manga", "manga-v2", "manga-v3"], default="style",
-                        help="Model type: style, chargrid, pixelart, manga, manga-v2, or manga-v3")
+    parser.add_argument("--model-type", choices=["style", "chargrid", "pixelart", "manga", "manga-v2", "manga-v3", "manga-v4"], default="style",
+                        help="Model type: style, chargrid, pixelart, manga, manga-v2, manga-v3, or manga-v4")
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -1086,7 +1340,9 @@ def main():
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
 
-    if args.model_type == "manga-v3":
+    if args.model_type == "manga-v4":
+        train_manga_v4(args)
+    elif args.model_type == "manga-v3":
         train_manga_v3(args)
     elif args.model_type == "manga-v2":
         train_manga_v2(args)

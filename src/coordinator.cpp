@@ -7,6 +7,7 @@
 #include <spdlog/spdlog.h>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <fstream>
 
 namespace lumina {
 
@@ -50,28 +51,58 @@ Coordinator::Coordinator(const std::filesystem::path& models_dir)
         }
     }
 
-    // Load Manga model (prefer V2 if available)
-    auto mg_v2_path = models_dir / "manga_v2.lmw";
-    if (std::filesystem::exists(mg_v2_path)) {
-        m_manga_v2 = std::make_unique<neural::MangaModelV2>(mg_v2_path);
-        if (!m_manga_v2->valid()) {
-            m_manga_v2.reset();
+    // Load Manga model — try v2 unified format first, then legacy
+    if (std::filesystem::exists(models_dir) && std::filesystem::is_directory(models_dir)) {
+        for (auto& entry : std::filesystem::directory_iterator(models_dir)) {
+            if (entry.path().extension() != ".lmw") continue;
+            try {
+                // Quick-peek the version by reading first 8 bytes
+                std::ifstream peek(entry.path(), std::ios::binary);
+                uint32_t magic, ver;
+                peek.read(reinterpret_cast<char*>(&magic), 4);
+                peek.read(reinterpret_cast<char*>(&ver), 4);
+                if (magic != neural::LMW_MAGIC || ver != neural::LMW_VERSION_2) continue;
+                peek.close();
+
+                auto wf = neural::WeightFile::load(entry.path());
+                if (wf.meta("model_family") == "manga") {
+                    m_manga_unified = std::make_unique<neural::MangaModelUnified>(entry.path());
+                    if (!m_manga_unified->valid()) {
+                        m_manga_unified.reset();
+                    } else {
+                        spdlog::info("Loaded unified manga model from {}", entry.path().filename().string());
+                        break;
+                    }
+                }
+            } catch (...) {
+                // Not a v2 file or not manga — skip
+            }
         }
     }
-    auto mg_path = models_dir / "manga.lmw";
-    if (std::filesystem::exists(mg_path)) {
-        m_manga = std::make_unique<neural::MangaModel>(mg_path);
-        if (!m_manga->valid()) {
-            m_manga.reset();
+
+    // Fallback: legacy manga models
+    if (!m_manga_unified) {
+        auto mg_v2_path = models_dir / "manga_v2.lmw";
+        if (std::filesystem::exists(mg_v2_path)) {
+            m_manga_v2 = std::make_unique<neural::MangaModelV2>(mg_v2_path);
+            if (!m_manga_v2->valid()) {
+                m_manga_v2.reset();
+            }
+        }
+        auto mg_path = models_dir / "manga.lmw";
+        if (std::filesystem::exists(mg_path)) {
+            m_manga = std::make_unique<neural::MangaModel>(mg_path);
+            if (!m_manga->valid()) {
+                m_manga.reset();
+            }
         }
     }
 
     auto loaded = loaded_styles();
-    spdlog::info("Coordinator: loaded {} models, segmenter: {}, chargrid: {}, manga: {}, manga_v2: {}",
+    spdlog::info("Coordinator: loaded {} models, segmenter: {}, chargrid: {}, manga: {}",
                  loaded.size(), has_segmenter() ? "yes" : "no",
                  has_chargrid() ? "yes" : "no",
-                 has_manga() ? "yes" : "no",
-                 m_manga_v2 ? "yes" : "no");
+                 has_manga() ? "yes" : "no");
 }
 
 bool Coordinator::has_model(const std::string& style) const {
@@ -88,7 +119,7 @@ bool Coordinator::has_chargrid() const {
 }
 
 bool Coordinator::has_manga() const {
-    return m_manga_v2 != nullptr || m_manga != nullptr;
+    return m_manga_unified != nullptr || m_manga_v2 != nullptr || m_manga != nullptr;
 }
 
 std::vector<std::string> Coordinator::loaded_styles() const {
@@ -441,10 +472,12 @@ Scene Coordinator::render_manga(const cv::Mat& image,
     cv::resize(image, resized, cv::Size(w, h), 0, 0, cv::INTER_AREA);
     auto input = neural::Tensor::from_cv(resized);
 
-    // Prefer V2 if available
-    neural::Tensor output = m_manga_v2
-        ? m_manga_v2->forward(input)
-        : m_manga->forward(input);
+    // Prefer unified > V2 > V1
+    neural::Tensor output = m_manga_unified
+        ? m_manga_unified->forward(input)
+        : m_manga_v2
+            ? m_manga_v2->forward(input)
+            : m_manga->forward(input);
     cv::Mat output_mat = output.to_cv();
 
     // Vectorize neural raster → SVG primitives
@@ -465,9 +498,11 @@ cv::Mat Coordinator::render_manga_raster(const cv::Mat& image) const {
     cv::Mat resized;
     cv::resize(image, resized, cv::Size(w, h), 0, 0, cv::INTER_AREA);
     auto input = neural::Tensor::from_cv(resized);
-    auto output = m_manga_v2
-        ? m_manga_v2->forward(input)
-        : m_manga->forward(input);
+    auto output = m_manga_unified
+        ? m_manga_unified->forward(input)
+        : m_manga_v2
+            ? m_manga_v2->forward(input)
+            : m_manga->forward(input);
     return output.to_cv();
 }
 

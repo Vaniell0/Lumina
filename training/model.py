@@ -533,6 +533,159 @@ class MangaNetV3(nn.Module):
         return self.head(d1)  # (output_3ch, line_mask, tone_map)
 
 
+class LightAttentionBlock(nn.Module):
+    """Lightweight spatial self-attention (~27K params at dim=80).
+
+    Shared Q=K projection, DWConv+PW FFN substitute.
+    Designed for bottleneck use at low spatial resolution (32×32).
+    """
+
+    def __init__(self, dim: int, heads: int = 4):
+        super().__init__()
+        assert dim % heads == 0
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.scale = self.head_dim ** -0.5
+
+        self.norm1 = nn.BatchNorm2d(dim)
+        self.qk = nn.Conv2d(dim, dim, 1, bias=True)    # shared Q=K
+        self.v = nn.Conv2d(dim, dim, 1, bias=True)
+        self.proj = nn.Conv2d(dim, dim, 1, bias=True)
+
+        self.norm2 = nn.BatchNorm2d(dim)
+        self.dw = nn.Conv2d(dim, dim, 3, padding=1, groups=dim, bias=True)
+        self.pw = nn.Conv2d(dim, dim, 1, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        N = H * W
+
+        # Self-attention with shared Q=K
+        z = self.norm1(x)
+        q = self.qk(z).reshape(B, self.heads, self.head_dim, N).permute(0, 1, 3, 2)
+        k = q  # shared Q=K
+        v = self.v(z).reshape(B, self.heads, self.head_dim, N).permute(0, 1, 3, 2)
+
+        attn = (q @ k.transpose(-2, -1)) * self.scale  # (B, h, N, N)
+        attn = attn.softmax(dim=-1)
+        out = (attn @ v).permute(0, 1, 3, 2).reshape(B, C, H, W)
+        x = x + self.proj(out)
+
+        # Local + channel mixing (DWConv FFN)
+        z = self.norm2(x)
+        x = x + self.pw(F.relu(self.dw(z)))
+
+        return x
+
+
+class MangaNetV4(nn.Module):
+    """
+    V4: Hybrid CNN + Bottleneck Attention.
+
+    Changes from V3:
+    1. Narrower channels: 32/56/80 (was 32/64/96) — fits attention budget
+    2. Bottleneck: DSConvBlock(80→80) + 2× LightAttentionBlock
+       - Replaces SE + TextureInject with true spatial self-attention
+       - Global context at 32×32 resolution (1024 tokens)
+    3. Skip projections: enc features projected to match narrower decoder
+    4. Decoder: 56/32/32 (narrower to compensate for attention params)
+
+    ~152K params (budget 150K)
+    """
+
+    def __init__(self):
+        super().__init__()
+        # Encoder: 4ch input (RGB + Sobel)
+        self.enc1 = DSConvBlock(4, 32)
+        self.enc2 = DSConvBlock(32, 56)
+        self.enc2_se = SEBlock(56, reduction=4)
+        self.enc3 = DSConvBlock(56, 80)
+        self.enc3_se = SEBlock(80, reduction=4)
+        self.pool = nn.MaxPool2d(2, 2)
+
+        # Dilated conv for expanded receptive field
+        self.dilated = DilatedDSConv(80, dilation=2)
+
+        # Bottleneck: DSConv + Attention (no SE, no texture)
+        self.bottleneck = DSConvBlock(80, 80)
+        self.attn1 = LightAttentionBlock(80, heads=4)
+        self.attn2 = LightAttentionBlock(80, heads=4)
+
+        # Skip projections: adapt encoder channels to decoder channels
+        self.skip3_proj = nn.Conv2d(80, 56, 1, bias=True)
+        self.skip2_proj = nn.Conv2d(56, 32, 1, bias=True)
+
+        # Decoder with SFT modulation
+        # Stage 3: 80→56
+        self.dec3_proj = nn.Conv2d(80, 56, 1, bias=True)
+        self.dec3_proj_bn = nn.BatchNorm2d(56)
+        self.sft3 = SFTBlock(56)
+        self.dec3 = DSConvBlock(56, 56)
+
+        # Stage 2: 56→32
+        self.dec2_proj = nn.Conv2d(56, 32, 1, bias=True)
+        self.dec2_proj_bn = nn.BatchNorm2d(32)
+        self.sft2 = SFTBlock(32)
+        self.dec2 = DSConvBlock(32, 32)
+
+        # Stage 1: 32→32
+        self.dec1_proj = nn.Conv2d(32, 32, 1, bias=True)
+        self.dec1_proj_bn = nn.BatchNorm2d(32)
+        self.sft1 = SFTBlock(32)
+        self.dec1 = DSConvBlock(32, 32)
+
+        self.up = nn.Upsample(scale_factor=2, mode="nearest")
+        self.relu = nn.ReLU(inplace=True)
+
+        # Decomposed head
+        self.head = DecomposedHead(in_ch=32)
+
+    @staticmethod
+    def sobel_input(rgb: torch.Tensor) -> torch.Tensor:
+        """Compute Sobel edge magnitude and cat as 4th channel."""
+        gray = rgb.mean(dim=1, keepdim=True)
+        sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]],
+                                dtype=rgb.dtype, device=rgb.device).view(1, 1, 3, 3)
+        sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]],
+                                dtype=rgb.dtype, device=rgb.device).view(1, 1, 3, 3)
+        gx = F.conv2d(gray, sobel_x, padding=1)
+        gy = F.conv2d(gray, sobel_y, padding=1)
+        edges = torch.sqrt(gx * gx + gy * gy + 1e-8)
+        edges = edges / (edges.amax(dim=(2, 3), keepdim=True) + 1e-8)
+        return torch.cat([rgb, edges], dim=1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Prepend Sobel channel if input is 3ch
+        if x.shape[1] == 3:
+            x = self.sobel_input(x)
+
+        # Encoder
+        e1 = self.enc1(x)                           # H×W×32
+        e2 = self.enc2_se(self.enc2(self.pool(e1)))  # H/2×W/2×56
+        e3 = self.enc3_se(self.enc3(self.pool(e2)))  # H/4×W/4×80
+        e3 = self.dilated(e3)                        # RF +8px
+
+        # Bottleneck with spatial attention
+        b = self.bottleneck(self.pool(e3))           # H/8×W/8×80
+        b = self.attn1(b)
+        b = self.attn2(b)
+
+        # Decoder with SFT modulation + skip projections
+        d3 = self.relu(self.dec3_proj_bn(self.dec3_proj(self.up(b))))  # H/4×W/4×56
+        d3 = self.sft3(d3, self.skip3_proj(e3))
+        d3 = self.dec3(d3)
+
+        d2 = self.relu(self.dec2_proj_bn(self.dec2_proj(self.up(d3))))  # H/2×W/2×32
+        d2 = self.sft2(d2, self.skip2_proj(e2))
+        d2 = self.dec2(d2)
+
+        d1 = self.relu(self.dec1_proj_bn(self.dec1_proj(self.up(d2))))  # H×W×32
+        d1 = self.sft1(d1, e1)  # enc1=32ch, dec1=32ch — no projection needed
+        d1 = self.dec1(d1)
+
+        return self.head(d1)  # (output_3ch, line_mask, tone_map)
+
+
 class MangaNetV2(nn.Module):
     """
     MangaNet with SFT skip connections, texture injection, and decomposed head.
@@ -654,3 +807,8 @@ if __name__ == "__main__":
     print(f"MangaNetV3 params: {count_params(mg3):,}")
     out, line, tone = mg3(x256)
     print(f"MangaNetV3 output: {out.shape}, line: {line.shape}, tone: {tone.shape}")
+
+    mg4 = MangaNetV4()
+    print(f"MangaNetV4 params: {count_params(mg4):,}")
+    out, line, tone = mg4(x256)
+    print(f"MangaNetV4 output: {out.shape}, line: {line.shape}, tone: {tone.shape}")

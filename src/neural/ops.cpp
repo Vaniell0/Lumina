@@ -191,6 +191,33 @@ Tensor depthwise_conv3x3(const Tensor& input, const DWConvWeights& w) {
     return output;
 }
 
+Tensor depthwise_conv3x3_dilated(const Tensor& input, const DWConvWeights& w, int dilation) {
+    Tensor output(w.channels, input.h, input.w);
+
+    for (int ch = 0; ch < w.channels; ++ch) {
+        float b = w.bias[ch];
+        int kernel_base = ch * 9;
+        for (int y = 0; y < input.h; ++y) {
+            for (int x = 0; x < input.w; ++x) {
+                float sum = b;
+                for (int ky = 0; ky < 3; ++ky) {
+                    int iy = y + (ky - 1) * dilation;
+                    if (iy < 0 || iy >= input.h) continue;
+                    for (int kx = 0; kx < 3; ++kx) {
+                        int ix = x + (kx - 1) * dilation;
+                        if (ix < 0 || ix >= input.w) continue;
+                        sum += input.at(ch, iy, ix) *
+                               w.kernel[kernel_base + ky * 3 + kx];
+                    }
+                }
+                output.at(ch, y, x) = sum;
+            }
+        }
+    }
+
+    return output;
+}
+
 Tensor add(const Tensor& a, const Tensor& b) {
     assert(a.c == b.c && a.h == b.h && a.w == b.w);
     Tensor out(a.c, a.h, a.w);

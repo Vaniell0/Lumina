@@ -58,6 +58,9 @@ Tensor conv1x1(const Tensor& input, const Conv1x1Weights& w);
 // Depthwise 3x3 convolution with pad=1, stride=1
 Tensor depthwise_conv3x3(const Tensor& input, const DWConvWeights& w);
 
+// Depthwise 3x3 convolution with dilation (pad=dilation, stride=1)
+Tensor depthwise_conv3x3_dilated(const Tensor& input, const DWConvWeights& w, int dilation);
+
 // Activation functions
 Tensor relu(const Tensor& x);
 Tensor sigmoid(const Tensor& x);

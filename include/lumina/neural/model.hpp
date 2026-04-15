@@ -362,4 +362,132 @@ private:
     float m_line_log_temp = 0.0f;
 };
 
+// ── DilatedDSConv weights ────────────────────────────────────
+
+struct DilatedDSConvWeights {
+    DWConvWeights   dw;    // dilated depthwise 3x3
+    BNWeights       bn1;
+    Conv1x1Weights  pw;    // pointwise 1x1
+    BNWeights       bn2;
+};
+
+// ── LightAttentionBlock weights (~27K at dim=80) ─────────────
+//
+// Lightweight spatial self-attention with shared Q=K projection
+// and DWConv+PW FFN substitute. Used in MangaModelV4 bottleneck.
+
+struct LightAttentionWeights {
+    BNWeights      norm1;
+    Conv1x1Weights qk;     // shared Q=K projection
+    Conv1x1Weights v;      // value projection
+    Conv1x1Weights proj;   // output projection
+    BNWeights      norm2;
+    DWConvWeights  dw;     // FFN depthwise 3x3
+    Conv1x1Weights pw;     // FFN pointwise 1x1
+};
+
+// ── MangaConfig — describes any manga model variant ─────────
+
+struct MangaConfig {
+    int in_channels = 3;
+    std::array<int, 3> enc_channels = {24, 48, 96};
+    int bottleneck_channels = 128;
+    bool has_se_encoder = false;   // SE blocks after enc2/enc3
+    bool has_dilated = false;      // DilatedDSConv after enc3
+    int dilated_rate = 2;
+    bool use_sft = false;          // false = concat skip, true = SFT
+    bool has_texture = false;      // TextureInject in bottleneck
+    bool decomposed_head = false;  // line+tone vs sigmoid
+    bool sobel_input = false;      // auto Sobel on 3ch input → 4ch
+    bool has_bottleneck_se = true;  // SE in bottleneck (V1-V3), false for V4
+    bool has_attention = false;     // LightAttention blocks in bottleneck (V4)
+    int n_attention_blocks = 0;
+    int attention_heads = 4;
+    bool has_skip_proj = false;     // encoder→decoder skip channel projection (V4)
+};
+
+// ── MangaModelUnified — loads any manga variant from v2 .lmw ─
+
+class MangaModelUnified {
+public:
+    explicit MangaModelUnified(const std::filesystem::path& weights_path);
+
+    Tensor forward(const Tensor& input) const;
+    MangaV2Output forward_decomposed(const Tensor& input) const;
+
+    bool valid() const { return m_loaded; }
+    bool has_decomposed_head() const { return m_cfg.decomposed_head; }
+    const MangaConfig& config() const { return m_cfg; }
+
+private:
+    Tensor dsconv_block(const Tensor& x, const DSConvBlockWeights& w) const;
+    Tensor se_block(const Tensor& x, const SEWeights& w) const;
+    Tensor sft_modulate(const Tensor& dec, const Tensor& enc, const SFTWeights& w) const;
+    Tensor compute_sobel(const Tensor& rgb) const;
+    Tensor attention_block(const Tensor& x, const LightAttentionWeights& w) const;
+
+    bool m_loaded = false;
+    MangaConfig m_cfg;
+
+    // Encoder
+    DSConvBlockWeights m_enc1;
+    DSConvBlockWeights m_enc2;
+    DSConvBlockWeights m_enc3;
+
+    // Optional encoder SE blocks
+    SEWeights m_enc2_se;
+    SEWeights m_enc3_se;
+
+    // Optional dilated conv after enc3
+    DilatedDSConvWeights m_dilated;
+
+    // Bottleneck + optional SE
+    DSConvBlockWeights m_bottleneck;
+    SEWeights          m_se;
+
+    // Optional attention blocks (V4)
+    std::vector<LightAttentionWeights> m_attn_blocks;
+
+    // Optional skip projections (V4 — enc→dec channel adaptation)
+    Conv1x1Weights m_skip3_proj;
+    Conv1x1Weights m_skip2_proj;
+
+    // Optional texture injection
+    Tensor         m_texture_embed;   // n_tex × spatial × spatial
+    Conv1x1Weights m_texture_proj;    // n_tex → bottleneck_channels
+
+    // Decoder — concat path (V1)
+    Conv1x1Weights     m_dec3_reduce;
+    BNWeights          m_dec3_reduce_bn;
+    Conv1x1Weights     m_dec2_reduce;
+    BNWeights          m_dec2_reduce_bn;
+    Conv1x1Weights     m_dec1_reduce;
+    BNWeights          m_dec1_reduce_bn;
+
+    // Decoder — SFT path (V2/V3)
+    Conv1x1Weights     m_dec3_proj;
+    BNWeights          m_dec3_proj_bn;
+    SFTWeights         m_sft3;
+    Conv1x1Weights     m_dec2_proj;
+    BNWeights          m_dec2_proj_bn;
+    SFTWeights         m_sft2;
+    Conv1x1Weights     m_dec1_proj;
+    BNWeights          m_dec1_proj_bn;
+    SFTWeights         m_sft1;
+
+    // Decoder DSConv blocks (shared by both paths)
+    DSConvBlockWeights m_dec3;
+    DSConvBlockWeights m_dec2;
+    DSConvBlockWeights m_dec1;
+
+    // Sigmoid head (V1)
+    Conv1x1Weights m_head_conv;
+
+    // Decomposed head (V2/V3)
+    Conv1x1Weights m_line_conv;
+    Conv1x1Weights m_tone_conv;
+    float m_line_bias = 0.0f;
+    float m_line_log_temp = 0.0f;
+};
+
 } // namespace lumina::neural

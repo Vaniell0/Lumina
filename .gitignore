@@ -24,3 +24,4 @@
 
 !tests/
 !models/
+models/*.lmw
