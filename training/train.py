@@ -23,6 +23,12 @@ from torch.amp import autocast, GradScaler
 from torch.utils.data import DataLoader, random_split
 
 from dataset import LuminaDataset, CharGridDataset, PixelArtDataset, MangaDataset
+
+
+def _safe_save(state_dict, path):
+    """torch.save with automatic parent directory creation."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(state_dict, path)
 from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNetV3, MangaNetV4, count_params
 from losses import sobel_edges_batch as _sobel_edges_batch
 from losses import weighted_l1 as _weighted_l1
@@ -104,7 +110,7 @@ def train_style(args):
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            torch.save(model.state_dict(), args.output)
+            _safe_save(model.state_dict(), args.output)
             print(f"  → Saved best model (val_loss={val_loss:.6f})")
 
     print(f"\nTraining complete. Best val_loss: {best_val_loss:.6f}")
@@ -225,7 +231,7 @@ def train_chargrid(args):
         if val_total < best_val_loss:
             best_val_loss = val_total
             stale = 0
-            torch.save(model.state_dict(), args.output)
+            _safe_save(model.state_dict(), args.output)
             print(f"  -> Saved best model (val_loss={val_total:.6f})")
         else:
             stale += 1
@@ -337,7 +343,7 @@ def train_pixelart(args):
         if val_total < best_val_loss:
             best_val_loss = val_total
             stale = 0
-            torch.save(model.state_dict(), args.output)
+            _safe_save(model.state_dict(), args.output)
             print(f"  -> Saved best model (val_loss={val_total:.6f})")
         else:
             stale += 1
@@ -422,9 +428,10 @@ def train_manga_v3(args):
     bin_weight = max(args.bin_weight, 0.3)   # V3: stronger binarization for sharp lines
     ffl_weight = args.ffl_weight
     dark_boost = args.dark_boost
-    line_sup_weight = 0.3
+    line_sup_weight = 0.8
     tone_smooth_weight = 0.15   # 3x V2 — cleaner tone
     white_area_weight = 0.2     # clean white areas
+    line_exist_weight = 0.5
 
     use_amp = device.type == "cuda"
     scaler = GradScaler("cuda", enabled=use_amp)
@@ -460,6 +467,7 @@ def train_manga_v3(args):
                     loss_tone_smooth = _tone_smoothness_loss(tone_map, line_mask)
                     loss_white = _white_area_loss(tone_map, targets)
                     loss_ffl = _focal_frequency_loss(output, targets)
+                    loss_line_exist = torch.clamp(0.3 - line_mask.max(dim=-1)[0].max(dim=-1)[0].mean(), min=0.0)
 
                     loss = (loss_l1
                             + edge_weight * loss_edge
@@ -467,7 +475,8 @@ def train_manga_v3(args):
                             + line_sup_weight * loss_line_sup
                             + tone_smooth_weight * loss_tone_smooth
                             + white_area_weight * loss_white
-                            + ffl_weight * loss_ffl)
+                            + ffl_weight * loss_ffl
+                            + line_exist_weight * loss_line_exist)
 
                 optimizer.zero_grad()
                 scaler.scale(loss).backward()
@@ -483,7 +492,7 @@ def train_manga_v3(args):
 
             # --- Per-epoch checkpoint (always) ---
             cp_path = checkpoints_dir / f"epoch_{epoch+1:03d}.pt"
-            torch.save(model.state_dict(), cp_path)
+            _safe_save(model.state_dict(), cp_path)
 
             # Validation
             run_val = (epoch + 1) % val_every == 0 or epoch == 0
@@ -558,7 +567,7 @@ def train_manga_v3(args):
             if run_val and val_total < best_val_loss:
                 best_val_loss = val_total
                 stale = 0
-                torch.save(model.state_dict(), args.output)
+                _safe_save(model.state_dict(), args.output)
                 print(f"  -> Saved best model (val_loss={val_total:.6f})", flush=True)
             elif run_val:
                 stale += 1
@@ -569,7 +578,7 @@ def train_manga_v3(args):
             if run_val and v3_composite > best_composite:
                 best_composite = v3_composite
                 best_comp_path = Path(args.output).with_suffix('.best_composite.pt')
-                torch.save(model.state_dict(), best_comp_path)
+                _safe_save(model.state_dict(), best_comp_path)
                 print(f"  -> Best composite: {v3_composite:.4f} → {best_comp_path}", flush=True)
 
             # Visual samples: input | prediction | target | line_mask | tone_map
@@ -600,7 +609,7 @@ def train_manga_v3(args):
 
     except KeyboardInterrupt:
         print(f"\n\nInterrupted at epoch {epoch+1}. Saving current model...", flush=True)
-        torch.save(model.state_dict(), args.output)
+        _safe_save(model.state_dict(), args.output)
         print(f"Model saved to: {args.output}", flush=True)
 
     print(f"\nTraining complete. Best val_loss: {best_val_loss:.6f}, Best composite: {best_composite:.4f}", flush=True)
@@ -680,9 +689,10 @@ def train_manga_v4(args):
     bin_weight = max(args.bin_weight, 0.3)
     ffl_weight = args.ffl_weight
     dark_boost = args.dark_boost
-    line_sup_weight = 0.3
+    line_sup_weight = 0.8
     tone_smooth_weight = 0.15
     white_area_weight = 0.2
+    line_exist_weight = 0.5
 
     use_amp = device.type == "cuda"
     scaler = GradScaler("cuda", enabled=use_amp)
@@ -718,6 +728,7 @@ def train_manga_v4(args):
                     loss_tone_smooth = _tone_smoothness_loss(tone_map, line_mask)
                     loss_white = _white_area_loss(tone_map, targets)
                     loss_ffl = _focal_frequency_loss(output, targets)
+                    loss_line_exist = torch.clamp(0.3 - line_mask.max(dim=-1)[0].max(dim=-1)[0].mean(), min=0.0)
 
                     loss = (loss_l1
                             + edge_weight * loss_edge
@@ -725,7 +736,8 @@ def train_manga_v4(args):
                             + line_sup_weight * loss_line_sup
                             + tone_smooth_weight * loss_tone_smooth
                             + white_area_weight * loss_white
-                            + ffl_weight * loss_ffl)
+                            + ffl_weight * loss_ffl
+                            + line_exist_weight * loss_line_exist)
 
                 optimizer.zero_grad()
                 scaler.scale(loss).backward()
@@ -740,7 +752,7 @@ def train_manga_v4(args):
             scheduler.step()
 
             cp_path = checkpoints_dir / f"epoch_{epoch+1:03d}.pt"
-            torch.save(model.state_dict(), cp_path)
+            _safe_save(model.state_dict(), cp_path)
 
             run_val = (epoch + 1) % val_every == 0 or epoch == 0
             if run_val:
@@ -813,7 +825,7 @@ def train_manga_v4(args):
             if run_val and val_total < best_val_loss:
                 best_val_loss = val_total
                 stale = 0
-                torch.save(model.state_dict(), args.output)
+                _safe_save(model.state_dict(), args.output)
                 print(f"  -> Saved best model (val_loss={val_total:.6f})", flush=True)
             elif run_val:
                 stale += 1
@@ -824,7 +836,7 @@ def train_manga_v4(args):
             if run_val and v3_composite > best_composite:
                 best_composite = v3_composite
                 best_comp_path = Path(args.output).with_suffix('.best_composite.pt')
-                torch.save(model.state_dict(), best_comp_path)
+                _safe_save(model.state_dict(), best_comp_path)
                 print(f"  -> Best composite: {v3_composite:.4f} -> {best_comp_path}", flush=True)
 
             if sample_every > 0 and (epoch + 1) % sample_every == 0:
@@ -854,7 +866,7 @@ def train_manga_v4(args):
 
     except KeyboardInterrupt:
         print(f"\n\nInterrupted at epoch {epoch+1}. Saving current model...", flush=True)
-        torch.save(model.state_dict(), args.output)
+        _safe_save(model.state_dict(), args.output)
         print(f"Model saved to: {args.output}", flush=True)
 
     print(f"\nTraining complete. Best val_loss: {best_val_loss:.6f}, Best composite: {best_composite:.4f}", flush=True)
