@@ -1,0 +1,99 @@
+#version 450
+
+// MangaNetV5/V6/V7 preprocess: RGB(3) -> 6ch = [R, G, B, Sobel|magnitude,
+// Laplacian|abs, LocalContrast normalized to [0,1]]. Per-image max normalization
+// for Sobel and Laplacian; local contrast uses (pixel - mean_5x5) / std_5x5
+// then min-max normalized to [0,1].
+//
+// To keep the shader reasonable, this version takes the input RGB as channel
+// data (CHW, 3 channels) and writes 6 channels.  For the first pass we compute
+// Sobel and Laplacian magnitudes in one go; local contrast uses a full 5x5
+// stencil with sum / sum² accumulator (no global pre-pass needed because each
+// pixel independently reads its 5x5 neighbourhood from the gray channel).
+//
+// Sobel/Laplacian peaks are normalized to a PASSED-IN max value in push;
+// the host pre-computes those scalars by a reduction pass (not included here,
+// use device-side reductions or one follow-up shader). Same for LC min/max.
+// Until those reductions exist, host can fake them as 1.0 (debug mode).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InRGB  { float rgb[];  };
+layout(std430, set = 0, binding = 1)           buffer Out6  { float o[];    };
+
+layout(push_constant) uniform Push {
+    int H;
+    int W;
+    // Pre-computed normalization scalars (host must fill in).
+    float sobel_max;
+    float lap_max;
+    float lc_min;
+    float lc_max;
+} pc;
+
+float gray_at(int y, int x) {
+    int idx = y * pc.W + x;
+    int stride = pc.H * pc.W;
+    return (rgb[0 * stride + idx] + rgb[1 * stride + idx] + rgb[2 * stride + idx]) / 3.0;
+}
+
+float clamp_pixel(float v, float lo, float hi) {
+    if (hi - lo < 1e-8) return 0.0;
+    return clamp((v - lo) / (hi - lo), 0.0, 1.0);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.W || y >= pc.H) return;
+
+    int idx = y * pc.W + x;
+    int stride = pc.H * pc.W;
+
+    // 0..2: copy RGB.
+    o[0 * stride + idx] = rgb[0 * stride + idx];
+    o[1 * stride + idx] = rgb[1 * stride + idx];
+    o[2 * stride + idx] = rgb[2 * stride + idx];
+
+    // Sobel magnitude on gray channel.
+    float gx = 0.0, gy = 0.0;
+    // Sx = [[-1,0,1],[-2,0,2],[-1,0,1]], Sy = [[-1,-2,-1],[0,0,0],[1,2,1]]
+    for (int ky = -1; ky <= 1; ++ky) {
+        int iy = clamp(y + ky, 0, pc.H - 1);
+        for (int kx = -1; kx <= 1; ++kx) {
+            int ix = clamp(x + kx, 0, pc.W - 1);
+            float g = gray_at(iy, ix);
+            int w_sx = (kx == -1 ? -1 : (kx == 1 ? 1 : 0)) * (ky == 0 ? 2 : 1);
+            int w_sy = (ky == -1 ? -1 : (ky == 1 ? 1 : 0)) * (kx == 0 ? 2 : 1);
+            gx += float(w_sx) * g;
+            gy += float(w_sy) * g;
+        }
+    }
+    float sobel = sqrt(gx * gx + gy * gy + 1e-8);
+    o[3 * stride + idx] = sobel / max(pc.sobel_max, 1e-8);
+
+    // Laplacian (abs): kernel [[0,1,0],[1,-4,1],[0,1,0]].
+    float center = gray_at(y, x);
+    float lap = 0.0;
+    if (y > 0)          lap += gray_at(y - 1, x);
+    if (y < pc.H - 1)   lap += gray_at(y + 1, x);
+    if (x > 0)          lap += gray_at(y, x - 1);
+    if (x < pc.W - 1)   lap += gray_at(y, x + 1);
+    lap -= 4.0 * center;
+    o[4 * stride + idx] = abs(lap) / max(pc.lap_max, 1e-8);
+
+    // Local contrast: (g - mean_5x5) / sqrt(var_5x5 + eps), normalized to [lc_min, lc_max].
+    float m = 0.0, m2 = 0.0; int n = 0;
+    for (int ky = -2; ky <= 2; ++ky) {
+        int iy = clamp(y + ky, 0, pc.H - 1);
+        for (int kx = -2; kx <= 2; ++kx) {
+            int ix = clamp(x + kx, 0, pc.W - 1);
+            float g = gray_at(iy, ix);
+            m += g; m2 += g * g; ++n;
+        }
+    }
+    m /= float(n); m2 /= float(n);
+    float var = max(m2 - m * m, 0.0);
+    float lc = (center - m) * inversesqrt(var + 1e-6);
+    o[5 * stride + idx] = clamp_pixel(lc, pc.lc_min, pc.lc_max);
+}

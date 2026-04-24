@@ -1,0 +1,58 @@
+#version 450
+
+// GroupNorm: divide C channels into G groups, normalize each group over (G_c, H, W),
+// then apply per-channel affine gamma/beta.
+//   mean_g = mean over group spatial; var_g = var over group spatial
+//   out = gamma * (x - mean_g) / sqrt(var_g + eps) + beta
+// Dispatch: one invocation per group (dim z), it computes mean/var inline then
+// writes all channels of that group. Simple but correct.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0)           buffer IOBuf  { float data[];   };
+layout(std430, set = 0, binding = 1) readonly buffer AffBuf  { float aff[];    };  // [gamma(C), beta(C)]
+
+layout(push_constant) uniform Push {
+    int C;
+    int H;
+    int W;
+    int G;        // number of groups
+    float eps;
+} pc;
+
+void main() {
+    int g = int(gl_GlobalInvocationID.z);
+    if (g >= pc.G) return;
+    int chpg = pc.C / pc.G;
+    int spatial = pc.H * pc.W;
+    int group_n = chpg * spatial;
+    int ch_start = g * chpg;
+
+    float sum = 0.0;
+    for (int ci = 0; ci < chpg; ++ci) {
+        int base = (ch_start + ci) * spatial;
+        for (int i = 0; i < spatial; ++i) sum += data[base + i];
+    }
+    float mean = sum / float(group_n);
+
+    float var = 0.0;
+    for (int ci = 0; ci < chpg; ++ci) {
+        int base = (ch_start + ci) * spatial;
+        for (int i = 0; i < spatial; ++i) {
+            float d = data[base + i] - mean;
+            var += d * d;
+        }
+    }
+    var /= float(group_n);
+
+    float inv_std = inversesqrt(var + pc.eps);
+    for (int ci = 0; ci < chpg; ++ci) {
+        int c = ch_start + ci;
+        float gamma = aff[0 * pc.C + c];
+        float beta  = aff[1 * pc.C + c];
+        int base = c * spatial;
+        for (int i = 0; i < spatial; ++i) {
+            data[base + i] = gamma * (data[base + i] - mean) * inv_std + beta;
+        }
+    }
+}

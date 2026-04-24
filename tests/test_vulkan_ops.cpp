@@ -129,6 +129,117 @@ int main() {
         vk::add(ctx, va, vb, vo);
         ok += close(vo.download(), ref, TOL, "add"); ++total;
     }
+    // ── multiply ─────────────────────────────────────────────────
+    {
+        const int C = 4, H = 16, W = 16;
+        Tensor a_t = random_tensor(C, H, W);
+        Tensor b_t = random_tensor(C, H, W);
+        Tensor ref = multiply(a_t, b_t);
+        vk::VTensor va(ctx, C, H, W, a_t.data.data());
+        vk::VTensor vb(ctx, C, H, W, b_t.data.data());
+        vk::VTensor vo(ctx, C, H, W);
+        vk::multiply(ctx, va, vb, vo);
+        ok += close(vo.download(), ref, TOL, "multiply"); ++total;
+    }
+    // ── sigmoid ──────────────────────────────────────────────────
+    {
+        const int C = 3, H = 8, W = 8;
+        Tensor inp = random_tensor(C, H, W);
+        Tensor ref = sigmoid(inp);
+        vk::VTensor vio(ctx, C, H, W, inp.data.data());
+        vk::sigmoid(ctx, vio);
+        ok += close(vio.download(), ref, TOL, "sigmoid"); ++total;
+    }
+    // ── tanh ─────────────────────────────────────────────────────
+    {
+        const int C = 3, H = 8, W = 8;
+        Tensor inp = random_tensor(C, H, W);
+        Tensor ref = tanh(inp);
+        vk::VTensor vio(ctx, C, H, W, inp.data.data());
+        vk::tanh_op(ctx, vio);
+        ok += close(vio.download(), ref, TOL, "tanh"); ++total;
+    }
+    // ── global_avg_pool ──────────────────────────────────────────
+    {
+        const int C = 8, H = 16, W = 16;
+        Tensor inp = random_tensor(C, H, W);
+        Tensor ref = global_avg_pool(inp);  // returns (C, 1, 1)
+        vk::VTensor vin(ctx, C, H, W, inp.data.data());
+        vk::VTensor vout(ctx, C, 1, 1);
+        vk::global_avg_pool(ctx, vin, vout);
+        ok += close(vout.download(), ref, TOL, "global_avg_pool"); ++total;
+    }
+    // ── linear (FC) ──────────────────────────────────────────────
+    {
+        const int Nin = 40, Nout = 16;
+        std::vector<float> xv(Nin);
+        for (auto& v : xv) v = urand(rng);
+        FCWeights fw;
+        fw.in_features = Nin; fw.out_features = Nout;
+        fw.weight.resize(Nout * Nin); fw.bias.resize(Nout);
+        for (auto& v : fw.weight) v = urand(rng) * 0.1f;
+        for (auto& v : fw.bias)   v = urand(rng) * 0.1f;
+        Tensor x_t(Nin, 1, 1); x_t.data = xv;
+        Tensor ref = fc(x_t, fw);
+        vk::VTensor vx(ctx, Nin, 1, 1, xv.data());
+        vk::VTensor vo(ctx, Nout, 1, 1);
+        vk::linear(ctx, vx, fw, vo);
+        ok += close(vo.download(), ref, TOL, "linear"); ++total;
+    }
+    // ── scale_channel ────────────────────────────────────────────
+    {
+        const int C = 6, H = 8, W = 8;
+        Tensor inp = random_tensor(C, H, W);
+        Tensor gate(C, 1, 1);
+        for (auto& v : gate.data) v = std::fabs(urand(rng));
+        // CPU ref: per-channel multiply
+        Tensor ref(C, H, W);
+        for (int c = 0; c < C; ++c)
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x)
+                    ref.at(c,y,x) = inp.at(c,y,x) * gate.data[c];
+        vk::VTensor vin(ctx, C, H, W, inp.data.data());
+        vk::VTensor vgate(ctx, C, 1, 1, gate.data.data());
+        vk::VTensor vout(ctx, C, H, W);
+        vk::scale_channel(ctx, vin, vgate, vout);
+        ok += close(vout.download(), ref, TOL, "scale_channel"); ++total;
+    }
+    // ── group_norm ───────────────────────────────────────────────
+    {
+        const int C = 8, H = 8, W = 8, G = 4;
+        Tensor inp = random_tensor(C, H, W);
+        std::vector<float> gamma(C), beta(C);
+        for (int c = 0; c < C; ++c) {
+            gamma[c] = 1.0f + 0.1f * urand(rng);
+            beta[c]  = 0.1f * urand(rng);
+        }
+        // CPU ref: compute per-group mean/var and apply affine.
+        Tensor ref = inp;
+        int chpg = C / G;
+        int spatial = H * W;
+        for (int g = 0; g < G; ++g) {
+            double sum = 0.0, sum2 = 0.0;
+            int n = chpg * spatial;
+            for (int ci = 0; ci < chpg; ++ci)
+                for (int i = 0; i < spatial; ++i) {
+                    float v = ref.data[(g*chpg + ci) * spatial + i];
+                    sum += v; sum2 += v*v;
+                }
+            float mean = static_cast<float>(sum / n);
+            float var  = static_cast<float>(sum2 / n - double(mean)*mean);
+            float inv  = 1.0f / std::sqrt(var + 1e-5f);
+            for (int ci = 0; ci < chpg; ++ci) {
+                int cc = g*chpg + ci;
+                for (int i = 0; i < spatial; ++i) {
+                    float& v = ref.data[cc * spatial + i];
+                    v = gamma[cc] * (v - mean) * inv + beta[cc];
+                }
+            }
+        }
+        vk::VTensor vio(ctx, C, H, W, inp.data.data());
+        vk::group_norm(ctx, vio, G, gamma, beta);
+        ok += close(vio.download(), ref, 1e-3f, "group_norm"); ++total;
+    }
 
     std::printf("\nResult: %d/%d passed\n", ok, total);
     return ok == total ? 0 : 1;

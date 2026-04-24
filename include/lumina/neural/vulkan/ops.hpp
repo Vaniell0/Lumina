@@ -28,4 +28,34 @@ void upsample2x(Context& ctx, const VTensor& in, VTensor& out);
 // Element-wise add: out = a + b.
 void add(Context& ctx, const VTensor& a, const VTensor& b, VTensor& out);
 
+// Element-wise multiply: out = a * b.
+void multiply(Context& ctx, const VTensor& a, const VTensor& b, VTensor& out);
+
+// Sigmoid / tanh in-place.
+void sigmoid(Context& ctx, VTensor& io);
+void tanh_op(Context& ctx, VTensor& io);
+
+// Per-channel scale (SE gate apply): out[c,y,x] = in[c,y,x] * gate[c]. `gate`
+// is a 1-D VTensor with shape (C, 1, 1).
+void scale_channel(Context& ctx, const VTensor& in, const VTensor& gate, VTensor& out);
+
+// Global average pool: (C, H, W) -> (C, 1, 1).
+void global_avg_pool(Context& ctx, const VTensor& in, VTensor& out);
+
+// Fully-connected on a 1-D vector (B=1): out (N_out) = W · x + b.
+void linear(Context& ctx, const VTensor& x, const FCWeights& w, VTensor& out);
+
+// GroupNorm in-place on (C, H, W). `aff` holds gamma(C) followed by beta(C).
+void group_norm(Context& ctx, VTensor& io, int groups,
+                const std::vector<float>& gamma,
+                const std::vector<float>& beta,
+                float eps = 1e-5f);
+
+// Preprocess RGB (3,H,W) -> 6ch (3 RGB + Sobel + Laplacian + LocalContrast).
+// Host must provide normalization scalars computed ahead of time (see CPU
+// `lumina::neural::MangaNetV5::preprocess_input` for how they are derived).
+void preprocess_6ch(Context& ctx, const VTensor& rgb_3ch, VTensor& out_6ch,
+                    float sobel_max, float lap_max,
+                    float lc_min,   float lc_max);
+
 }  // namespace lumina::neural::vk

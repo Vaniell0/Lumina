@@ -1,0 +1,25 @@
+#version 450
+
+// Per-channel scale (SE gate): out[c,y,x] = in[c,y,x] * gate[c].
+// Used to apply global-avg-pool sigmoid vector back to the feature map.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf   { float in_data[];   };
+layout(std430, set = 0, binding = 1) readonly buffer GateBuf { float gate[];      };
+layout(std430, set = 0, binding = 2)           buffer OutBuf { float out_data[];  };
+
+layout(push_constant) uniform Push {
+    int C;
+    int H;
+    int W;
+} pc;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int c = int(gl_GlobalInvocationID.z);
+    if (x >= pc.W || y >= pc.H || c >= pc.C) return;
+    int idx = (c * pc.H + y) * pc.W + x;
+    out_data[idx] = in_data[idx] * gate[c];
+}

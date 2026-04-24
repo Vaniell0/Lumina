@@ -29,7 +29,10 @@ if(LUMINA_WITH_VULKAN)
     set(LUMINA_SHADER_BIN_DIR  ${CMAKE_CURRENT_BINARY_DIR}/shaders)
     file(MAKE_DIRECTORY ${LUMINA_SHADER_BIN_DIR})
 
-    set(LUMINA_SHADERS conv2d conv1x1 dwconv3x3 batchnorm relu maxpool2x2 upsample2x add)
+    set(LUMINA_SHADERS
+        conv2d conv1x1 dwconv3x3 batchnorm relu maxpool2x2 upsample2x add
+        sigmoid tanh multiply scale_channel global_avg_pool linear group_norm
+        preprocess_6ch)
     set(LUMINA_SPV_FILES)
     foreach(shader ${LUMINA_SHADERS})
         set(src "${LUMINA_SHADER_SRC_DIR}/${shader}.comp")

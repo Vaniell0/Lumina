@@ -1,0 +1,25 @@
+#version 450
+
+// Fully-connected (linear) layer: out[o] = sum_i x[i] * W[o,i] + b[o].
+// Expects input/output as flat 1D vectors (B=1).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer XBuf   { float x[];     };
+layout(std430, set = 0, binding = 1) readonly buffer WBuf   { float weight[];};
+layout(std430, set = 0, binding = 2) readonly buffer BBuf   { float bias[];  };
+layout(std430, set = 0, binding = 3)           buffer OBuf  { float out_[];  };
+
+layout(push_constant) uniform Push {
+    int Nin;
+    int Nout;
+} pc;
+
+void main() {
+    int o = int(gl_GlobalInvocationID.x);
+    if (o >= pc.Nout) return;
+    float sum = bias[o];
+    int base = o * pc.Nin;
+    for (int i = 0; i < pc.Nin; ++i) sum += x[i] * weight[base + i];
+    out_[o] = sum;
+}
