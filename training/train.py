@@ -1271,6 +1271,22 @@ def train_manga_v6(args):
     samples_dir.mkdir(parents=True, exist_ok=True)
     sample_every = getattr(args, 'sample_every', 1)
 
+    # Continue-aware epoch numbering: if --resume and checkpoints_dir already has
+    # epoch_NNN.pt files, continue numbering from max+1 instead of overwriting.
+    # Seeds best_val_loss / best_composite from existing metrics so new run does
+    # not lose historical best.
+    import re
+    start_epoch = 0
+    if args.resume:
+        existing_cp = sorted(checkpoints_dir.glob("epoch_*.pt"))
+        nums = [int(re.search(r'epoch_(\d+)\.pt', p.name).group(1))
+                for p in existing_cp
+                if re.search(r'epoch_(\d+)\.pt', p.name)]
+        if nums:
+            start_epoch = max(nums)
+            print(f"Resume numbering: continuing from epoch {start_epoch + 1} "
+                  f"(found {len(nums)} prior checkpoints)", flush=True)
+
     l1_loss = nn.L1Loss()
     trainable = list(model.parameters())
     if distill_adapter is not None:
@@ -1303,6 +1319,21 @@ def train_manga_v6(args):
     stale = 0
     val_every = getattr(args, 'val_every', 1)
 
+    # Seed best values from historical metrics jsons on continue.
+    if start_epoch > 0:
+        import json as _json
+        for jp in sorted(checkpoints_dir.glob("epoch_*_metrics.json")):
+            try:
+                m = _json.load(open(jp))
+                if m.get("val_loss", float("inf")) < best_val_loss:
+                    best_val_loss = float(m["val_loss"])
+                if m.get("composite_v3", 0) > best_composite:
+                    best_composite = float(m["composite_v3"])
+            except Exception:
+                pass
+        print(f"Seeded from history: best_val={best_val_loss:.6f}, "
+              f"best_comp={best_composite:.4f}", flush=True)
+
     def _compute_loss(output, line_mask, tone_map, targets, target_edges):
         loss_l1 = _weighted_l1(output, targets, dark_boost=dark_boost)
         pred_edges = _sobel_edges_batch(output)
@@ -1331,12 +1362,14 @@ def train_manga_v6(args):
 
     try:
         for epoch in range(args.epochs):
+            ep_num   = start_epoch + epoch + 1
+            ep_total = start_epoch + args.epochs
             if resample:
                 train_loader, val_loader, n_train, n_val = _make_loaders()
 
             model.train()
             train_total = 0.0
-            pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}",
+            pbar = tqdm(train_loader, desc=f"Epoch {ep_num}/{ep_total}",
                         leave=False, unit="batch")
             for inputs, targets, target_edges in pbar:
                 inputs = inputs.to(device)
@@ -1385,7 +1418,7 @@ def train_manga_v6(args):
             train_total /= n_train
             scheduler.step()
 
-            cp_path = checkpoints_dir / f"epoch_{epoch+1:03d}.pt"
+            cp_path = checkpoints_dir / f"epoch_{ep_num:03d}.pt"
             _safe_save(model.state_dict(), cp_path)
 
             run_val = (epoch + 1) % val_every == 0 or epoch == 0
@@ -1420,7 +1453,7 @@ def train_manga_v6(args):
                 v3_composite = composite_score_v3(base_m, decomp_m)
 
                 epoch_metrics = {
-                    "epoch": epoch + 1,
+                    "epoch": ep_num,
                     "train_loss": train_total,
                     "val_loss": val_total,
                     "lr": optimizer.param_groups[0]["lr"],
@@ -1429,7 +1462,7 @@ def train_manga_v6(args):
                     "base": base_m.to_dict(),
                     "decomposed": decomp_m.to_dict(),
                 }
-                with open(checkpoints_dir / f"epoch_{epoch+1:03d}_metrics.json", "w") as f:
+                with open(checkpoints_dir / f"epoch_{ep_num:03d}_metrics.json", "w") as f:
                     json.dump(epoch_metrics, f, indent=2, default=lambda x: float(x))
             else:
                 val_total = best_val_loss
@@ -1438,7 +1471,7 @@ def train_manga_v6(args):
             lr = optimizer.param_groups[0]["lr"]
             val_str = f"val={val_total:.6f}" if run_val else "val=skip"
             comp_str = f"comp={v3_composite:.4f}" if run_val else ""
-            print(f"Epoch {epoch+1:3d}/{args.epochs}  "
+            print(f"Epoch {ep_num:3d}/{ep_total}  "
                   f"train={train_total:.6f}  {val_str}  {comp_str}  lr={lr:.2e}", flush=True)
 
             if run_val and val_total < best_val_loss:
@@ -1479,11 +1512,11 @@ def train_manga_v6(args):
                         rows.append(np.concatenate([inp_np, out_np, tgt_np, line_np, tone_np], axis=1))
                     grid = np.concatenate(rows, axis=0)
                     grid_bgr = cv2.cvtColor(grid, cv2.COLOR_RGB2BGR)
-                    cv2.imwrite(str(samples_dir / f"epoch_{epoch+1:03d}.png"), grid_bgr)
-                    print(f"  -> Sample: {samples_dir}/epoch_{epoch+1:03d}.png", flush=True)
+                    cv2.imwrite(str(samples_dir / f"epoch_{ep_num:03d}.png"), grid_bgr)
+                    print(f"  -> Sample: {samples_dir}/epoch_{ep_num:03d}.png", flush=True)
 
     except KeyboardInterrupt:
-        print(f"\n\nInterrupted at epoch {epoch+1}. Saving current model...", flush=True)
+        print(f"\n\nInterrupted at epoch {ep_num}. Saving current model...", flush=True)
         _safe_save(model.state_dict(), args.output)
 
     print(f"\nTraining complete. Best val_loss: {best_val_loss:.6f}, "
@@ -1502,15 +1535,48 @@ def train_manga_v7(args):
 
 
 def train_manga_v7_mini(args):
-    """Train MangaNetV7Mini — compact ~34K network, single Swin block, no deep supervision."""
+    """Distill a frozen V7 teacher into compact MangaNetV7Mini (~34K params).
+
+    V7Mini is **not** trained from scratch on ground truth only — it would just be
+    a small network competing on the same task with 6× less capacity. Instead, a
+    fully-trained V7 (path via --teacher) is frozen and used as a soft-label
+    provider: student mimics V7's pixel output, its line_mask, its tone_map, and
+    its bottleneck feature map. Ground-truth loss keeps the student grounded.
+
+    Loss weights (empirical defaults):
+        1.0  reconstruction stack (weighted_l1 + edge + bin + … + style-aware)
+        1.5  L1(student_output, teacher_output)
+        0.3  L1(student_line,   teacher_line)
+        0.3  L1(student_tone,   teacher_tone)
+        0.2  1 − cos(adapter(student_bn_40ch), teacher_bn_80ch)
+        0.05 optional DINOv2 feature match (if --distill-vjepa, low weight
+              since V7 already carries that signal)
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
     import json
     from tqdm import tqdm
     import random as _rnd
+    import torch.nn.functional as F
     from torch.utils.data import Subset
     from metrics import compute_metrics, compute_decomposed_metrics, composite_score_v3
+
+    teacher_path = getattr(args, "teacher", None) or args.resume
+    if not teacher_path:
+        raise SystemExit("V7Mini is distillation from a V7 teacher: "
+                         "pass --teacher <v7_checkpoint.pt> (or reuse --resume).")
+
+    teacher = MangaNetV7().to(device)
+    tstate = torch.load(teacher_path, map_location=device, weights_only=True)
+    tstate = MangaNetV6.remap_v5_keys(tstate)
+    tstate = MangaNetV7.remap_v6_keys(tstate)
+    t_missing, t_unexpected = teacher.load_state_dict(tstate, strict=False)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad = False
+    print(f"Teacher V7: {teacher_path}  params={count_params(teacher):,}  "
+          f"(missing={len(t_missing)}, unexpected={len(t_unexpected)})")
 
     full_dataset = MangaDataset(args.data_dir, size=args.size)
     full_size = len(full_dataset)
@@ -1544,23 +1610,30 @@ def train_manga_v7_mini(args):
     print(f"Train: {n_train} (augmented), Val: {n_val}")
 
     model = MangaNetV7Mini().to(device)
-    if args.resume:
-        state = torch.load(args.resume, map_location=device, weights_only=True)
-        missing, unexpected = model.load_state_dict(state, strict=False)
+    student_resume = getattr(args, "student_resume", None)
+    if student_resume:
+        rstate = torch.load(student_resume, map_location=device, weights_only=True)
+        missing, unexpected = model.load_state_dict(rstate, strict=False)
         if missing or unexpected:
-            print(f"Resume: missing={len(missing)}, unexpected={len(unexpected)}")
-    print(f"Model params: {count_params(model):,}")
+            print(f"Student resume: missing={len(missing)}, unexpected={len(unexpected)}")
+    print(f"Student MangaNetV7Mini params: {count_params(model):,}")
+
+    # Bottleneck feature adapter: student 40-ch @ H/8 → teacher 80-ch @ H/8.
+    bn_adapter = nn.Sequential(
+        nn.Conv2d(40, 64, 1, bias=True),
+        nn.ReLU(inplace=True),
+        nn.Conv2d(64, 80, 1, bias=True),
+    ).to(device)
+    print(f"BN adapter (40→80): {count_params(bn_adapter):,} params")
 
     distiller = None
     distill_adapter = None
-    distill_weight = float(getattr(args, 'distill_weight', 0.0))
+    distill_weight = float(getattr(args, 'distill_weight', 0.05))
     if getattr(args, 'distill_vjepa', False):
         prefer = getattr(args, 'distill_backend', 'auto')
         distiller = VJepaDistiller(device=device, prefer=prefer)
-        # V7Mini bottleneck is 40-channel, so adapter input differs from V6/V7.
         distill_adapter = VJepaAdapter(in_channels=40, out_dim=distiller.feat_dim).to(device)
-        print(f"Distillation ON: teacher={distiller.backend}, feat_dim={distiller.feat_dim}, "
-              f"adapter params={count_params(distill_adapter):,}, weight={distill_weight}")
+        print(f"Optional DINOv2 distill ON: {distiller.backend}, weight={distill_weight}")
 
     output_parent = Path(args.output).parent
     checkpoints_dir = output_parent / "checkpoints_v7_mini"
@@ -1570,14 +1643,14 @@ def train_manga_v7_mini(args):
     sample_every = getattr(args, 'sample_every', 1)
 
     l1_loss = nn.L1Loss()
-    trainable = list(model.parameters())
+    trainable = list(model.parameters()) + list(bn_adapter.parameters())
     if distill_adapter is not None:
         trainable += list(distill_adapter.parameters())
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
         optimizer, T_0=30, T_mult=2)
 
-    # Loss weights (same semantics as V6 train)
+    # Ground-truth loss weights (same semantics as V6 train)
     edge_weight        = args.edge_weight
     bin_weight         = max(args.bin_weight, 0.3)
     ffl_weight         = args.ffl_weight
@@ -1589,6 +1662,12 @@ def train_manga_v7_mini(args):
     bimodal_weight     = 0.1
     line_sharp_weight  = 0.05
     tone_flat_weight   = 0.1
+
+    # Teacher-imitation weights (V7 distillation)
+    w_teacher_out     = 1.5
+    w_teacher_line    = 0.3
+    w_teacher_tone    = 0.3
+    w_teacher_feature = 0.2
 
     use_amp = device.type == "cuda"
     scaler = GradScaler("cuda", enabled=use_amp)
@@ -1634,23 +1713,48 @@ def train_manga_v7_mini(args):
             for inputs, targets, target_edges in pbar:
                 inputs = inputs.to(device); targets = targets.to(device)
                 target_edges = target_edges.to(device)
+
+                # Teacher forward (frozen, no grad). Same style_idx for both so the
+                # student imitates exactly what the teacher would produce on this
+                # image+style pair. Using a random idx per batch covers all 8 styles
+                # over the epoch.
+                style_idx = int(torch.randint(teacher.n_styles, (1,)).item())
+                with torch.no_grad():
+                    out_t, line_t, tone_t, bn_t = teacher(
+                        inputs, style_idx=style_idx, return_bottleneck=True)
+
                 with autocast("cuda", enabled=use_amp):
-                    if distiller is not None:
-                        out, line, tone, feat = model(inputs, return_bottleneck=True)
-                    else:
-                        out, line, tone = model(inputs)
-                    loss = _compute_loss(out, line, tone, targets, target_edges)
+                    out, line, tone, feat = model(
+                        inputs, style_idx=style_idx, return_bottleneck=True)
+
+                    loss_gt = _compute_loss(out, line, tone, targets, target_edges)
+
+                    # Teacher output imitation
+                    loss_out  = w_teacher_out  * l1_loss(out,  out_t.detach())
+                    loss_line = w_teacher_line * l1_loss(line, line_t.detach())
+                    loss_tone = w_teacher_tone * l1_loss(tone, tone_t.detach())
+
+                    # Bottleneck feature match: 40ch student → 80ch teacher via adapter
+                    proj_bn = bn_adapter(feat)   # (B, 80, H/8, W/8)
+                    s_vec = F.normalize(proj_bn.flatten(1),        dim=1)
+                    t_vec = F.normalize(bn_t.detach().flatten(1),  dim=1)
+                    loss_bn = w_teacher_feature * (1.0 - (s_vec * t_vec).sum(dim=1)).mean()
+
+                    loss = loss_gt + loss_out + loss_line + loss_tone + loss_bn
+
                     if distiller is not None:
                         student_proj = distill_adapter(feat)
                         teacher_feat = distiller.extract(inputs[:, :3])
                         loss = loss + distill_weight * _feature_distill_loss(
                             student_proj, teacher_feat)
+
                 optimizer.zero_grad()
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
                 train_total += loss.item() * inputs.size(0)
-                pbar.set_postfix(loss=f"{loss.item():.4f}")
+                pbar.set_postfix(loss=f"{loss.item():.4f}",
+                                 gt=f"{loss_gt.item():.2f}", t=f"{loss_out.item():.2f}")
             pbar.close()
             train_total /= n_train
             scheduler.step()
@@ -1843,6 +1947,10 @@ def main():
                         help="V6 only: weight for feature distillation loss (default: 0.1)")
     parser.add_argument("--init-from-style", type=int, default=0,
                         help="manga-v6-user only: base style index for user-style init (0-7)")
+    parser.add_argument("--teacher", default=None,
+                        help="manga-v7-mini only: path to trained V7 checkpoint to distill from")
+    parser.add_argument("--student-resume", default=None,
+                        help="manga-v7-mini only: resume a previous V7Mini checkpoint (student)")
     args = parser.parse_args()
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,19 @@
+#version 450
+
+// Element-wise add: out = a + b. In-place when out aliases a.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ABuf { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BBuf { float b[]; };
+layout(std430, set = 0, binding = 2)           buffer OBuf { float o[]; };
+
+layout(push_constant) uniform Push {
+    int N;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc.N)) return;
+    o[i] = a[i] + b[i];
+}

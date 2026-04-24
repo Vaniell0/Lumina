@@ -1,0 +1,18 @@
+#version 450
+
+// In-place ReLU: x = max(x, 0).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer IOBuf { float data[]; };
+
+layout(push_constant) uniform Push {
+    int N;   // total elements = C*H*W
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc.N)) return;
+    float v = data[i];
+    data[i] = v > 0.0 ? v : 0.0;
+}

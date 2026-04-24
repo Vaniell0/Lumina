@@ -1,0 +1,33 @@
+#version 450
+
+// Pointwise 1x1 convolution: out[co,y,x] = sum_ci in[ci,y,x] * W[co,ci] + b[co]
+// Layout: kernel[co * Cin + ci], bias[co]
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf     { float in_data[];   };
+layout(std430, set = 0, binding = 1) readonly buffer KernelBuf { float ker_data[];  };
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf   { float bias_data[]; };
+layout(std430, set = 0, binding = 3)           buffer OutBuf   { float out_data[];  };
+
+layout(push_constant) uniform Push {
+    int Cin;
+    int Cout;
+    int H;
+    int W;
+} pc;
+
+void main() {
+    int x  = int(gl_GlobalInvocationID.x);
+    int y  = int(gl_GlobalInvocationID.y);
+    int co = int(gl_GlobalInvocationID.z);
+    if (x >= pc.W || y >= pc.H || co >= pc.Cout) return;
+
+    float sum = bias_data[co];
+    int ker_base = co * pc.Cin;
+    int spatial  = y * pc.W + x;
+    for (int ci = 0; ci < pc.Cin; ++ci) {
+        sum += in_data[ci * pc.H * pc.W + spatial] * ker_data[ker_base + ci];
+    }
+    out_data[co * pc.H * pc.W + spatial] = sum;
+}

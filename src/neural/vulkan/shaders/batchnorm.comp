@@ -1,0 +1,33 @@
+#version 450
+
+// BatchNorm (inference: uses running mean/var):
+//   out = gamma * (in - mean) / sqrt(var + eps) + beta
+// Per-channel parameters. One invocation per (c, y, x).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0)           buffer IOBuf  { float data[];    };
+layout(std430, set = 0, binding = 1) readonly buffer ParBuf  { float params[];  }; // [gamma(C), beta(C), mean(C), var(C)]
+
+layout(push_constant) uniform Push {
+    int C;
+    int H;
+    int W;
+    float eps;
+} pc;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int c = int(gl_GlobalInvocationID.z);
+    if (x >= pc.W || y >= pc.H || c >= pc.C) return;
+
+    float gamma = params[0 * pc.C + c];
+    float beta  = params[1 * pc.C + c];
+    float mean  = params[2 * pc.C + c];
+    float var   = params[3 * pc.C + c];
+
+    int idx = (c * pc.H + y) * pc.W + x;
+    float v = data[idx];
+    data[idx] = gamma * (v - mean) * inversesqrt(var + pc.eps) + beta;
+}

@@ -29,7 +29,7 @@ if(LUMINA_WITH_VULKAN)
     set(LUMINA_SHADER_BIN_DIR  ${CMAKE_CURRENT_BINARY_DIR}/shaders)
     file(MAKE_DIRECTORY ${LUMINA_SHADER_BIN_DIR})
 
-    set(LUMINA_SHADERS conv2d)
+    set(LUMINA_SHADERS conv2d conv1x1 dwconv3x3 batchnorm relu maxpool2x2 upsample2x add)
     set(LUMINA_SPV_FILES)
     foreach(shader ${LUMINA_SHADERS})
         set(src "${LUMINA_SHADER_SRC_DIR}/${shader}.comp")
@@ -63,6 +63,7 @@ if(LUMINA_WITH_VULKAN)
         src/neural/vulkan/context.cpp
         src/neural/vulkan/vtensor.cpp
         src/neural/vulkan/conv2d.cpp
+        src/neural/vulkan/ops.cpp
     )
 endif()
 
@@ -113,6 +114,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     if(LUMINA_WITH_VULKAN)
         add_executable(test_vulkan_conv2d tests/test_vulkan_conv2d.cpp)
         target_link_libraries(test_vulkan_conv2d PRIVATE lumina)
+
+        add_executable(test_vulkan_ops tests/test_vulkan_ops.cpp)
+        target_link_libraries(test_vulkan_ops PRIVATE lumina)
     endif()
 endif()
 

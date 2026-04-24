@@ -1,0 +1,32 @@
+#version 450
+
+// MaxPool 2x2 stride=2. Input (C, H, W) -> output (C, H/2, W/2).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf  { float in_data[];  };
+layout(std430, set = 0, binding = 1)           buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    int C;
+    int H;   // input height
+    int W;   // input width
+} pc;
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int oy = int(gl_GlobalInvocationID.y);
+    int c  = int(gl_GlobalInvocationID.z);
+    int oH = pc.H / 2;
+    int oW = pc.W / 2;
+    if (ox >= oW || oy >= oH || c >= pc.C) return;
+
+    int ix = ox * 2;
+    int iy = oy * 2;
+    int base = c * pc.H * pc.W;
+    float a = in_data[base + (iy    ) * pc.W + (ix    )];
+    float b = in_data[base + (iy    ) * pc.W + (ix + 1)];
+    float c_ = in_data[base + (iy + 1) * pc.W + (ix    )];
+    float d = in_data[base + (iy + 1) * pc.W + (ix + 1)];
+    out_data[c * oH * oW + oy * oW + ox] = max(max(a, b), max(c_, d));
+}
