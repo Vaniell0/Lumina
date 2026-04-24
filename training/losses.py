@@ -258,6 +258,20 @@ def tone_flatness_loss(tone_map: torch.Tensor, line_mask: torch.Tensor) -> torch
     return masked_var.mean()
 
 
+def feature_distill_loss(student_proj: torch.Tensor,
+                         teacher_feat: torch.Tensor) -> torch.Tensor:
+    """Cosine-distance distillation loss between student-projected features and
+    a pretrained teacher (V-JEPA / DINOv2).
+
+    Both inputs (B, D). Teacher is detached — only the student adapter and backbone
+    receive gradients. Cosine is scale-invariant so the student does not need to
+    match teacher magnitude.
+    """
+    s = F.normalize(student_proj, dim=-1)
+    t = F.normalize(teacher_feat.detach(), dim=-1)
+    return (1.0 - (s * t).sum(dim=-1)).mean()
+
+
 def _build_vgg16_features(up_to_layer: int = 15) -> nn.Sequential:
     """Build VGG16 feature extractor without torchvision dependency.
 

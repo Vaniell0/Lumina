@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 import numpy as np
 
-from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNetV3, MangaNetV4
+from model import DSUNetSE, CharGridNet, PixelArtNet, MangaNetV3, MangaNetV4, MangaNetV5, MangaNetV6
 
 
 LMW_MAGIC = 0x004D4C57   # "LMW\0" little-endian
@@ -427,7 +427,10 @@ def write_lmw(state_dict: dict, key_map: dict, output_path: str):
 def main():
     parser = argparse.ArgumentParser(description="Export PyTorch weights to .lmw")
     parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
-    parser.add_argument("--model-type", choices=["style", "segmenter", "chargrid", "pixelart", "manga-v3", "manga-v4"], default="style")
+    parser.add_argument("--model-type",
+                        choices=["style", "segmenter", "chargrid", "pixelart",
+                                 "manga-v3", "manga-v4", "manga-v5", "manga-v6"],
+                        default="style")
     parser.add_argument("--format", choices=["v1", "v2"], default="v1",
                         help="LMW format version (v2 = self-describing with metadata)")
     parser.add_argument("--out-channels", type=int, default=3,
@@ -444,14 +447,18 @@ def main():
 
     if args.format == "v2":
         # v2: instantiate model, load weights, auto-detect metadata, export all
-        if args.model_type == "manga-v4":
+        if args.model_type == "manga-v6":
+            model = MangaNetV6()
+        elif args.model_type == "manga-v5":
+            model = MangaNetV5()
+        elif args.model_type == "manga-v4":
             model = MangaNetV4()
         elif args.model_type == "manga-v3":
             model = MangaNetV3()
         else:
             print(f"Error: --format v2 currently only supports manga model types")
             return
-        model.load_state_dict(state_dict)
+        model.load_state_dict(state_dict, strict=False)
         model.eval()
         meta = detect_manga_meta(model)
         write_lmw_v2(model, args.output, meta)

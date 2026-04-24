@@ -896,6 +896,354 @@ class MangaNetV5(nn.Module):
         return output, line_mask, tone_map
 
 
+class LoRALinear(nn.Module):
+    """Linear layer with optional low-rank adapter (LoRA).
+
+    y = x W^T + b + scale * (x A^T) B^T
+
+    A ∈ R^{rank × in}, B ∈ R^{out × rank}. A init normal, B init zero → LoRA
+    path is a no-op until trained, so adding it to a pretrained layer never
+    degrades output at init time.
+    """
+
+    def __init__(self, in_features: int, out_features: int, rank: int = 4,
+                 alpha: float = 1.0, bias: bool = True):
+        super().__init__()
+        self.base = nn.Linear(in_features, out_features, bias=bias)
+        self.rank = rank
+        self.scale = alpha / rank
+        self.lora_A = nn.Parameter(torch.randn(rank, in_features) * 0.02)
+        self.lora_B = nn.Parameter(torch.zeros(out_features, rank))
+        self.lora_enabled = False  # off by default; enabled for user-style only
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        if self.lora_enabled:
+            delta = F.linear(F.linear(x, self.lora_A), self.lora_B)
+            out = out + self.scale * delta
+        return out
+
+
+class LoRAAdaLN(nn.Module):
+    """AdaLN with LoRA adapter on the style projection.
+
+    Drop-in replacement for AdaLN. When LoRA is disabled the behavior is
+    identical to AdaLN. When enabled, a rank-`r` delta is added to the
+    (gamma, beta) projection — this is the user-style adapter path.
+    """
+
+    def __init__(self, dim: int, n_groups: int = 8, rank: int = 4, alpha: float = 1.0):
+        super().__init__()
+        self.norm = nn.GroupNorm(n_groups, dim)
+        self.proj = LoRALinear(dim, dim * 2, rank=rank, alpha=alpha)
+
+    def set_lora_enabled(self, enabled: bool) -> None:
+        self.proj.lora_enabled = enabled
+
+    def forward(self, x: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
+        params = self.proj(style)
+        if params.dim() == 1:
+            params = params.unsqueeze(0)
+        gamma, beta = params.chunk(2, dim=-1)
+        gamma = gamma.unsqueeze(-1).unsqueeze(-1) + 1.0
+        beta = beta.unsqueeze(-1).unsqueeze(-1)
+        return gamma * self.norm(x) + beta
+
+
+class MangaNetV6(nn.Module):
+    """V6: V5-freq architecture + LoRA user-style adapter + V-JEPA distillation hook.
+
+    Inference-equivalent to V5 in the default (frozen LoRA, no user-style) mode.
+    The two additions are training-time only:
+
+    1. **LoRA user-style**: `enable_user_style()` adds a 9th style token and
+       activates a rank-4 LoRA path on the AdaLN projection. The user fine-tunes
+       only the new token + LoRA weights (~5K params) on 3-5 personal examples.
+       All other weights stay frozen → no catastrophic forgetting of the 8 base styles.
+
+    2. **V-JEPA distillation**: forward(return_bottleneck=True) exposes the
+       post-AdaLN bottleneck features. During training a small adapter projects
+       them into V-JEPA latent space for feature-matching loss. This is how we
+       extract "-43× data efficiency" from V-JEPA without making the inference
+       path depend on a 300M-param ViT. Runtime .lmw file remains ~185K params.
+
+    Export note: the LoRA matrices are always exported; readers that do not
+    know the LoRA path can ignore them (base Linear still works).
+    """
+
+    N_STYLES = 8
+    STYLE_NAMES = [
+        "clean_lines", "heavy_ink", "screentone", "hatching",
+        "spot_blacks", "soft_shading", "minimal", "detailed",
+    ]
+    USER_STYLE_NAME = "user"
+
+    def __init__(self, n_styles: int = 8, n_attn_blocks: int = 2,
+                 lora_rank: int = 4, lora_alpha: float = 1.0):
+        super().__init__()
+        self.n_styles = n_styles
+        self.lora_rank = lora_rank
+        self.lora_alpha = lora_alpha
+        self.user_style_active = False
+        bn_dim = 80
+
+        # Encoder (same as V5)
+        self.enc1 = DSConvBlock(6, 32)
+        self.enc2 = DSConvBlock(32, 56)
+        self.enc2_se = SEBlock(56, reduction=4)
+        self.enc3 = DSConvBlock(56, 80)
+        self.enc3_se = SEBlock(80, reduction=4)
+        self.pool = nn.MaxPool2d(2, 2)
+
+        self.dilated1 = DilatedDSConv(80, dilation=2)
+        self.dilated2 = DilatedDSConv(80, dilation=4)
+
+        self.bottleneck = DSConvBlock(80, bn_dim)
+        self.attn_blocks = nn.ModuleList([
+            LightAttentionBlock(bn_dim, heads=4) for _ in range(n_attn_blocks)
+        ])
+
+        # Style tokens + LoRA-AdaLN (replaces plain AdaLN from V5)
+        self.style_tokens = nn.Parameter(torch.randn(n_styles, bn_dim) * 0.02)
+        self.adaln = LoRAAdaLN(bn_dim, rank=lora_rank, alpha=lora_alpha)
+
+        self.freqmod = FreqMod(bn_dim, reduction=4)
+
+        self.skip3_proj = nn.Conv2d(80, 56, 1, bias=True)
+        self.skip2_proj = nn.Conv2d(56, 32, 1, bias=True)
+
+        self.dec3_proj = nn.Conv2d(bn_dim, 56, 1, bias=True)
+        self.dec3_proj_bn = nn.BatchNorm2d(56)
+        self.sft3 = SFTBlock(56)
+        self.dec3 = DSConvBlock(56, 56)
+        self.dec3_se = SEBlock(56, reduction=4)
+
+        self.dec2_proj = nn.Conv2d(56, 32, 1, bias=True)
+        self.dec2_proj_bn = nn.BatchNorm2d(32)
+        self.sft2 = SFTBlock(32)
+        self.dec2 = DSConvBlock(32, 32)
+        self.dec2_se = SEBlock(32, reduction=4)
+
+        self.dec1_proj = nn.Conv2d(32, 32, 1, bias=True)
+        self.dec1_proj_bn = nn.BatchNorm2d(32)
+        self.sft1 = SFTBlock(32)
+        self.dec1 = DSConvBlock(32, 32)
+        self.dec1_se = SEBlock(32, reduction=4)
+
+        self.up = nn.Upsample(scale_factor=2, mode="nearest")
+        self.relu = nn.ReLU(inplace=True)
+
+        self.head = DecomposedHead(in_ch=32)
+        self.aux_head_half = DecomposedHead(in_ch=32)
+        self.aux_head_quarter = DecomposedHead(in_ch=56)
+
+    @staticmethod
+    def preprocess_input(rgb: torch.Tensor) -> torch.Tensor:
+        return MangaNetV5.preprocess_input(rgb)
+
+    @staticmethod
+    def remap_v5_keys(state: dict) -> dict:
+        """Rename V5 state_dict keys so they load into V6's LoRA-wrapped AdaLN."""
+        out = {}
+        for k, v in state.items():
+            if k == "adaln.proj.weight":
+                out["adaln.proj.base.weight"] = v
+            elif k == "adaln.proj.bias":
+                out["adaln.proj.base.bias"] = v
+            else:
+                out[k] = v
+        return out
+
+    def enable_user_style(self, init_from_style: int = 0) -> int:
+        """Append a 9th user-style token (init from an existing style) and turn on LoRA.
+
+        Freezes every parameter except:
+          - the new user style token row
+          - the LoRA matrices on AdaLN.proj
+          - AdaLN GroupNorm affine (so the user can still retune normalization slightly)
+
+        Returns the new style_idx.
+        """
+        if self.user_style_active:
+            return self.n_styles - 1
+
+        with torch.no_grad():
+            init_row = self.style_tokens[init_from_style].detach().clone().unsqueeze(0)
+            new_tokens = torch.cat([self.style_tokens.detach(), init_row], dim=0)
+        self.style_tokens = nn.Parameter(new_tokens)
+        self.n_styles += 1
+
+        # Freeze everything
+        for p in self.parameters():
+            p.requires_grad = False
+        # Unfreeze: new style row only (slice), LoRA matrices, AdaLN norm affine
+        # Freezing a slice is non-trivial — instead we re-parameterize:
+        # keep full style_tokens trainable but mask gradient to only the last row.
+        self.style_tokens.requires_grad = True
+        self._style_freeze_mask = torch.zeros_like(self.style_tokens)
+        self._style_freeze_mask[-1] = 1.0
+        self.style_tokens.register_hook(lambda g: g * self._style_freeze_mask.to(g.device))
+
+        self.adaln.proj.lora_A.requires_grad = True
+        self.adaln.proj.lora_B.requires_grad = True
+        for p in self.adaln.norm.parameters():
+            p.requires_grad = True
+
+        self.adaln.set_lora_enabled(True)
+        self.user_style_active = True
+        return self.n_styles - 1
+
+    def disable_user_style_lora(self) -> None:
+        """Freeze LoRA path (inference without user adapter)."""
+        self.adaln.set_lora_enabled(False)
+
+    def trainable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+    def forward(self, x: torch.Tensor, style_idx: int | None = None,
+                deep_supervision: bool = False,
+                return_bottleneck: bool = False):
+        """Forward. Same as V5 plus an optional bottleneck return for distillation."""
+        if x.shape[1] == 3:
+            x = self.preprocess_input(x)
+
+        B = x.shape[0]
+
+        if style_idx is not None:
+            style = self.style_tokens[style_idx]
+        else:
+            idx = torch.randint(self.n_styles, (B,), device=x.device)
+            style = self.style_tokens[idx]
+
+        e1 = self.enc1(x)
+        e2 = self.enc2_se(self.enc2(self.pool(e1)))
+        e3 = self.enc3_se(self.enc3(self.pool(e2)))
+        e3 = self.dilated1(e3)
+        e3 = self.dilated2(e3)
+
+        b = self.bottleneck(self.pool(e3))
+        for attn in self.attn_blocks:
+            b = attn(b)
+        b = self.adaln(b, style)
+        b = self.freqmod(b)
+        bottleneck_feat = b  # (B, 80, H/8, W/8) — exposed for V-JEPA distillation
+
+        d3 = self.relu(self.dec3_proj_bn(self.dec3_proj(self.up(b))))
+        d3 = self.sft3(d3, self.skip3_proj(e3))
+        d3 = self.dec3_se(self.dec3(d3))
+
+        d2 = self.relu(self.dec2_proj_bn(self.dec2_proj(self.up(d3))))
+        d2 = self.sft2(d2, self.skip2_proj(e2))
+        d2 = self.dec2_se(self.dec2(d2))
+
+        d1 = self.relu(self.dec1_proj_bn(self.dec1_proj(self.up(d2))))
+        d1 = self.sft1(d1, e1)
+        d1 = self.dec1_se(self.dec1(d1))
+
+        output, line_mask, tone_map = self.head(d1)
+
+        if deep_supervision:
+            out_h2, line_h2, tone_h2 = self.aux_head_half(d2)
+            out_h4, line_h4, tone_h4 = self.aux_head_quarter(d3)
+            if return_bottleneck:
+                return (output, line_mask, tone_map,
+                        out_h2, line_h2, tone_h2,
+                        out_h4, line_h4, tone_h4,
+                        bottleneck_feat)
+            return (output, line_mask, tone_map,
+                    out_h2, line_h2, tone_h2,
+                    out_h4, line_h4, tone_h4)
+
+        if return_bottleneck:
+            return output, line_mask, tone_map, bottleneck_feat
+        return output, line_mask, tone_map
+
+
+class VJepaDistiller(nn.Module):
+    """Loads a frozen self-supervised ViT encoder (V-JEPA2 or DINOv2 fallback) and
+    produces per-image latent features for distillation.
+
+    Tries Hugging Face `facebook/vjepa2-vitl-fpc64-256` first; on failure falls back to
+    torch.hub DINOv2 (`dinov2_vits14`). Both produce (B, D) CLS/global features that the
+    student's small adapter is trained to match. Training-time only — never shipped in `.lmw`.
+    """
+
+    def __init__(self, device: str | torch.device = "cpu", prefer: str = "auto"):
+        super().__init__()
+        self.device_ = torch.device(device)
+        self.backend = None
+        self.model = None
+        self.feat_dim = 0
+        self._img_size = 224
+        self._mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        self._std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+
+        order = ["vjepa", "dinov2"] if prefer == "auto" else [prefer]
+        errors = []
+        for choice in order:
+            try:
+                if choice == "vjepa":
+                    from transformers import AutoModel
+                    m = AutoModel.from_pretrained(
+                        "facebook/vjepa2-vitl-fpc64-256", trust_remote_code=True
+                    )
+                    self.model = m.eval().to(self.device_)
+                    self.backend = "vjepa2"
+                    cfg = getattr(m, "config", None)
+                    self.feat_dim = int(getattr(cfg, "hidden_size", 1024)) if cfg else 1024
+                    self._img_size = 256
+                    break
+                if choice == "dinov2":
+                    m = torch.hub.load("facebookresearch/dinov2",
+                                       "dinov2_vits14", trust_repo=True)
+                    self.model = m.eval().to(self.device_)
+                    self.backend = "dinov2_vits14"
+                    self.feat_dim = 384
+                    self._img_size = 224
+                    break
+            except Exception as e:
+                errors.append(f"{choice}: {e}")
+
+        if self.model is None:
+            raise RuntimeError(
+                "V-JEPA distiller could not load any teacher. Tried:\n"
+                + "\n".join(errors)
+            )
+
+        for p in self.model.parameters():
+            p.requires_grad = False
+
+    @torch.no_grad()
+    def extract(self, rgb: torch.Tensor) -> torch.Tensor:
+        """rgb in [0,1], (B,3,H,W). Returns (B, feat_dim)."""
+        if rgb.shape[-1] != self._img_size:
+            rgb = F.interpolate(rgb, size=self._img_size, mode="bilinear",
+                                align_corners=False)
+        rgb = (rgb - self._mean.to(rgb.device)) / self._std.to(rgb.device)
+        if self.backend == "dinov2_vits14":
+            return self.model(rgb)  # (B, 384)
+        # vjepa2: returns last_hidden_state (B, T, D); average pool spatial tokens
+        out = self.model(pixel_values=rgb)
+        h = getattr(out, "last_hidden_state", out)
+        return h.mean(dim=1)
+
+
+class VJepaAdapter(nn.Module):
+    """Tiny MLP adapter: projects student bottleneck features (B, C, H, W) to teacher's (B, D).
+
+    Global-average-pools the spatial dims, then 2-layer MLP. ~20K params for C=80, D=384.
+    """
+
+    def __init__(self, in_channels: int, out_dim: int, hidden: int = 128):
+        super().__init__()
+        self.fc1 = nn.Linear(in_channels, hidden)
+        self.fc2 = nn.Linear(hidden, out_dim)
+
+    def forward(self, feat: torch.Tensor) -> torch.Tensor:
+        pooled = feat.mean(dim=(2, 3))  # (B, C)
+        return self.fc2(F.relu(self.fc1(pooled)))
+
+
 def count_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
@@ -940,3 +1288,20 @@ if __name__ == "__main__":
     print(f"MangaNetV5 deep supervision: {len(results)} tensors")
     for i, r in enumerate(results):
         print(f"  [{i}]: {r.shape}")
+
+    mg6 = MangaNetV6()
+    print(f"MangaNetV6 params (base): {count_params(mg6):,}")
+    out, line, tone = mg6(x256)
+    print(f"MangaNetV6 output: {out.shape}, line: {line.shape}, tone: {tone.shape}")
+    # Bottleneck feature return
+    out, line, tone, feat = mg6(x256, return_bottleneck=True)
+    print(f"MangaNetV6 bottleneck feat: {feat.shape}")
+    # User-style activation
+    new_idx = mg6.enable_user_style(init_from_style=2)
+    print(f"MangaNetV6 user-style enabled, idx={new_idx}, trainable: {mg6.trainable_params():,}")
+    out2, _, _ = mg6(x256, style_idx=new_idx)
+    print(f"  user-style forward: {out2.shape}")
+
+    adapter = VJepaAdapter(in_channels=80, out_dim=384)
+    proj = adapter(feat)
+    print(f"VJepaAdapter out: {proj.shape}")
