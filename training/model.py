@@ -517,6 +517,116 @@ class LightAttentionBlock(nn.Module):
         return x
 
 
+class SwinWindowAttentionBlock(nn.Module):
+    """Shifted-window self-attention (Liu et al. 2021) for image-to-image tasks.
+
+    Scale-invariant: attention is computed inside fixed-size windows (w×w), so the
+    compute is O(N) instead of O(N²). Position is encoded through a learnable
+    **relative** position bias indexed by (Δrow, Δcol) inside the window — this bias
+    does not depend on absolute image size, so the block works unchanged at any
+    bottleneck shape. Between layers the windows are shifted by w/2 so information
+    leaks across window boundaries (SW-MSA).
+
+    Args:
+        dim:      number of channels
+        heads:    attention heads (dim must be divisible)
+        window:   window size (default 8 — divides 32, 64, most bottleneck shapes)
+        shift:    shift offset (0 = W-MSA, window//2 = SW-MSA). Default window//2 if shift==-1.
+    """
+
+    def __init__(self, dim: int, heads: int = 4, window: int = 8, shift: int = -1):
+        super().__init__()
+        assert dim % heads == 0
+        self.heads    = heads
+        self.head_dim = dim // heads
+        self.scale    = self.head_dim ** -0.5
+        self.window   = window
+        self.shift    = (window // 2) if shift == -1 else shift
+
+        self.norm1 = nn.GroupNorm(1, dim)         # simple LayerNorm-equiv, spatial-agnostic
+        self.qkv   = nn.Conv2d(dim, dim * 3, 1, bias=True)
+        self.proj  = nn.Conv2d(dim, dim, 1, bias=True)
+
+        # Relative position bias: (2w-1)² entries, indexed by (Δy+w-1, Δx+w-1).
+        self.rel_bias = nn.Parameter(
+            torch.zeros((2 * window - 1) * (2 * window - 1), heads))
+        nn.init.trunc_normal_(self.rel_bias, std=0.02)
+
+        # Precompute relative index table (w², w²) → flat index into rel_bias.
+        coords = torch.stack(torch.meshgrid(
+            torch.arange(window), torch.arange(window), indexing="ij"))  # (2, w, w)
+        coords = coords.flatten(1)                                        # (2, w²)
+        rel    = coords[:, :, None] - coords[:, None, :]                  # (2, w², w²)
+        rel    = rel.permute(1, 2, 0).contiguous()                        # (w², w², 2)
+        rel[:, :, 0] += window - 1
+        rel[:, :, 1] += window - 1
+        rel_idx = rel[:, :, 0] * (2 * window - 1) + rel[:, :, 1]          # (w², w²)
+        self.register_buffer("rel_idx", rel_idx.view(-1), persistent=False)
+
+        self.norm2 = nn.GroupNorm(1, dim)
+        self.dw    = nn.Conv2d(dim, dim, 3, padding=1, groups=dim, bias=True)
+        self.pw    = nn.Conv2d(dim, dim, 1, bias=True)
+
+    def _pad_to_window(self, x: torch.Tensor):
+        B, C, H, W = x.shape
+        w = self.window
+        pad_h = (w - H % w) % w
+        pad_w = (w - W % w) % w
+        if pad_h or pad_w:
+            x = F.pad(x, (0, pad_w, 0, pad_h))
+        return x, H, W, pad_h, pad_w
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        shortcut = x
+        x = self.norm1(x)
+        x, H, W, pad_h, pad_w = self._pad_to_window(x)
+        B, C, Hp, Wp = x.shape
+        w = self.window
+
+        if self.shift > 0:
+            x = torch.roll(x, shifts=(-self.shift, -self.shift), dims=(2, 3))
+
+        qkv = self.qkv(x)                                                # (B, 3C, Hp, Wp)
+        qkv = qkv.reshape(B, 3, self.heads, self.head_dim, Hp, Wp)
+        q, k, v = qkv.unbind(dim=1)                                      # (B, heads, head_dim, Hp, Wp)
+
+        # Window partition: (B, heads, head_dim, Hp/w, w, Wp/w, w) → (B·nw, heads, w², head_dim)
+        def to_windows(t):
+            t = t.reshape(B, self.heads, self.head_dim,
+                          Hp // w, w, Wp // w, w)
+            t = t.permute(0, 3, 5, 1, 4, 6, 2).contiguous()              # (B, nH, nW, heads, w, w, head_dim)
+            t = t.reshape(B * (Hp // w) * (Wp // w), self.heads, w * w, self.head_dim)
+            return t
+
+        qw = to_windows(q)
+        kw = to_windows(k)
+        vw = to_windows(v)
+
+        attn = (qw @ kw.transpose(-2, -1)) * self.scale                   # (B·nw, heads, w², w²)
+        bias = self.rel_bias[self.rel_idx].view(w * w, w * w, self.heads).permute(2, 0, 1)
+        attn = attn + bias.unsqueeze(0)
+        attn = attn.softmax(dim=-1)
+
+        out = (attn @ vw)                                                 # (B·nw, heads, w², head_dim)
+        # Undo partition.
+        out = out.reshape(B, Hp // w, Wp // w, self.heads, w, w, self.head_dim)
+        out = out.permute(0, 3, 6, 1, 4, 2, 5).contiguous()               # (B, heads, head_dim, nH, w, nW, w)
+        out = out.reshape(B, C, Hp, Wp)
+
+        if self.shift > 0:
+            out = torch.roll(out, shifts=(self.shift, self.shift), dims=(2, 3))
+
+        if pad_h or pad_w:
+            out = out[:, :, :H, :W]
+
+        x = shortcut + self.proj(out)
+
+        # DWConv FFN
+        z = self.norm2(x)
+        x = x + self.pw(F.relu(self.dw(z)))
+        return x
+
+
 class AdaLN(nn.Module):
     """Adaptive Layer Normalization: style token modulates features via affine transform.
 
@@ -893,6 +1003,277 @@ class MangaNetV5(nn.Module):
                     out_h2, line_h2, tone_h2,
                     out_h4, line_h4, tone_h4)
 
+        return output, line_mask, tone_map
+
+
+class MangaNetV7(nn.Module):
+    """V7: V6 architecture with SwinWindowAttentionBlock in place of LightAttention.
+
+    Attention is scale-invariant (fixed 8×8 windows, relative position bias), so
+    native-resolution inference produces no positional-encoding artefacts. Compute
+    is O(N) in bottleneck pixels instead of O(N²) — important for real-time paths.
+
+    Keeps all V6 extensions: LoRA-aware AdaLN (user-style 9th slot), optional
+    V-JEPA/DINOv2 feature distillation via `return_bottleneck=True`. Exact same
+    API as V6; only the attention stack differs.
+    """
+
+    N_STYLES = 8
+    STYLE_NAMES = MangaNetV5.STYLE_NAMES
+    USER_STYLE_NAME = "user"
+
+    def __init__(self, n_styles: int = 8, n_attn_blocks: int = 2,
+                 lora_rank: int = 4, lora_alpha: float = 1.0,
+                 window: int = 8):
+        super().__init__()
+        self.n_styles = n_styles
+        self.lora_rank = lora_rank
+        self.lora_alpha = lora_alpha
+        self.user_style_active = False
+        bn_dim = 80
+
+        self.enc1 = DSConvBlock(6, 32)
+        self.enc2 = DSConvBlock(32, 56)
+        self.enc2_se = SEBlock(56, reduction=4)
+        self.enc3 = DSConvBlock(56, 80)
+        self.enc3_se = SEBlock(80, reduction=4)
+        self.pool = nn.MaxPool2d(2, 2)
+
+        self.dilated1 = DilatedDSConv(80, dilation=2)
+        self.dilated2 = DilatedDSConv(80, dilation=4)
+
+        self.bottleneck = DSConvBlock(80, bn_dim)
+
+        # Swin: alternate regular and shifted windows.
+        shifts = [0 if i % 2 == 0 else window // 2 for i in range(n_attn_blocks)]
+        self.attn_blocks = nn.ModuleList([
+            SwinWindowAttentionBlock(bn_dim, heads=4, window=window, shift=s)
+            for s in shifts
+        ])
+
+        self.style_tokens = nn.Parameter(torch.randn(n_styles, bn_dim) * 0.02)
+        self.adaln = LoRAAdaLN(bn_dim, rank=lora_rank, alpha=lora_alpha)
+
+        self.freqmod = FreqMod(bn_dim, reduction=4)
+
+        self.skip3_proj = nn.Conv2d(80, 56, 1, bias=True)
+        self.skip2_proj = nn.Conv2d(56, 32, 1, bias=True)
+
+        self.dec3_proj = nn.Conv2d(bn_dim, 56, 1, bias=True)
+        self.dec3_proj_bn = nn.BatchNorm2d(56)
+        self.sft3 = SFTBlock(56)
+        self.dec3 = DSConvBlock(56, 56)
+        self.dec3_se = SEBlock(56, reduction=4)
+
+        self.dec2_proj = nn.Conv2d(56, 32, 1, bias=True)
+        self.dec2_proj_bn = nn.BatchNorm2d(32)
+        self.sft2 = SFTBlock(32)
+        self.dec2 = DSConvBlock(32, 32)
+        self.dec2_se = SEBlock(32, reduction=4)
+
+        self.dec1_proj = nn.Conv2d(32, 32, 1, bias=True)
+        self.dec1_proj_bn = nn.BatchNorm2d(32)
+        self.sft1 = SFTBlock(32)
+        self.dec1 = DSConvBlock(32, 32)
+        self.dec1_se = SEBlock(32, reduction=4)
+
+        self.up = nn.Upsample(scale_factor=2, mode="nearest")
+        self.relu = nn.ReLU(inplace=True)
+
+        self.head = DecomposedHead(in_ch=32)
+        self.aux_head_half = DecomposedHead(in_ch=32)
+        self.aux_head_quarter = DecomposedHead(in_ch=56)
+
+    @staticmethod
+    def preprocess_input(rgb: torch.Tensor) -> torch.Tensor:
+        return MangaNetV5.preprocess_input(rgb)
+
+    @staticmethod
+    def remap_v6_keys(state: dict) -> dict:
+        """Drop V6 attention-specific keys (pos_h/pos_w, light attn norm1) when
+        resuming a V6 checkpoint into V7. The rest of the architecture is the
+        same — encoder/decoder/AdaLN/FreqMod weights transfer cleanly.
+        """
+        drop_substrings = ("attn_blocks.",)
+        return {k: v for k, v in state.items() if not any(s in k for s in drop_substrings)}
+
+    def enable_user_style(self, init_from_style: int = 0) -> int:
+        if self.user_style_active:
+            return self.n_styles - 1
+        with torch.no_grad():
+            init_row = self.style_tokens[init_from_style].detach().clone().unsqueeze(0)
+            new_tokens = torch.cat([self.style_tokens.detach(), init_row], dim=0)
+        self.style_tokens = nn.Parameter(new_tokens)
+        self.n_styles += 1
+        for p in self.parameters():
+            p.requires_grad = False
+        self.style_tokens.requires_grad = True
+        self._style_freeze_mask = torch.zeros_like(self.style_tokens)
+        self._style_freeze_mask[-1] = 1.0
+        self.style_tokens.register_hook(lambda g: g * self._style_freeze_mask.to(g.device))
+        self.adaln.proj.lora_A.requires_grad = True
+        self.adaln.proj.lora_B.requires_grad = True
+        for p in self.adaln.norm.parameters():
+            p.requires_grad = True
+        self.adaln.set_lora_enabled(True)
+        self.user_style_active = True
+        return self.n_styles - 1
+
+    def disable_user_style_lora(self) -> None:
+        self.adaln.set_lora_enabled(False)
+
+    def trainable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+    def forward(self, x: torch.Tensor, style_idx: int | None = None,
+                deep_supervision: bool = False,
+                return_bottleneck: bool = False):
+        if x.shape[1] == 3:
+            x = self.preprocess_input(x)
+
+        B = x.shape[0]
+        if style_idx is not None:
+            style = self.style_tokens[style_idx]
+        else:
+            idx = torch.randint(self.n_styles, (B,), device=x.device)
+            style = self.style_tokens[idx]
+
+        e1 = self.enc1(x)
+        e2 = self.enc2_se(self.enc2(self.pool(e1)))
+        e3 = self.enc3_se(self.enc3(self.pool(e2)))
+        e3 = self.dilated1(e3)
+        e3 = self.dilated2(e3)
+
+        b = self.bottleneck(self.pool(e3))
+        for attn in self.attn_blocks:
+            b = attn(b)
+        b = self.adaln(b, style)
+        b = self.freqmod(b)
+        bottleneck_feat = b
+
+        d3 = self.relu(self.dec3_proj_bn(self.dec3_proj(self.up(b))))
+        d3 = self.sft3(d3, self.skip3_proj(e3))
+        d3 = self.dec3_se(self.dec3(d3))
+
+        d2 = self.relu(self.dec2_proj_bn(self.dec2_proj(self.up(d3))))
+        d2 = self.sft2(d2, self.skip2_proj(e2))
+        d2 = self.dec2_se(self.dec2(d2))
+
+        d1 = self.relu(self.dec1_proj_bn(self.dec1_proj(self.up(d2))))
+        d1 = self.sft1(d1, e1)
+        d1 = self.dec1_se(self.dec1(d1))
+
+        output, line_mask, tone_map = self.head(d1)
+
+        if deep_supervision:
+            out_h2, line_h2, tone_h2 = self.aux_head_half(d2)
+            out_h4, line_h4, tone_h4 = self.aux_head_quarter(d3)
+            if return_bottleneck:
+                return (output, line_mask, tone_map,
+                        out_h2, line_h2, tone_h2,
+                        out_h4, line_h4, tone_h4,
+                        bottleneck_feat)
+            return (output, line_mask, tone_map,
+                    out_h2, line_h2, tone_h2,
+                    out_h4, line_h4, tone_h4)
+
+        if return_bottleneck:
+            return output, line_mask, tone_map, bottleneck_feat
+        return output, line_mask, tone_map
+
+
+class MangaNetV7Mini(nn.Module):
+    """V7Mini: compact sibling of V7 for real-time inference on integrated GPUs.
+
+    Trade-offs vs V7:
+      - narrower: 16/24/40 channels (vs 32/56/80)
+      - bottleneck 40 dim, **single** Swin block (no shifted pair)
+      - no FreqMod, no double-dilated conv, no deep-supervision aux heads
+      - LoRA-aware AdaLN retained (so user-style fine-tune still works)
+      - 6ch input kept (cheap structural channels are too useful to drop)
+
+    Target: ~80K params, GPU-friendly ops only. Same style token semantics as V6/V7.
+    """
+
+    N_STYLES = 8
+    STYLE_NAMES = MangaNetV5.STYLE_NAMES
+
+    def __init__(self, n_styles: int = 8, lora_rank: int = 4, window: int = 8):
+        super().__init__()
+        self.n_styles = n_styles
+        bn_dim = 40
+
+        self.enc1 = DSConvBlock(6, 16)
+        self.enc2 = DSConvBlock(16, 24)
+        self.enc2_se = SEBlock(24, reduction=4)
+        self.enc3 = DSConvBlock(24, 40)
+        self.enc3_se = SEBlock(40, reduction=4)
+        self.pool = nn.MaxPool2d(2, 2)
+
+        self.bottleneck = DSConvBlock(40, bn_dim)
+        self.attn = SwinWindowAttentionBlock(bn_dim, heads=4, window=window, shift=0)
+
+        self.style_tokens = nn.Parameter(torch.randn(n_styles, bn_dim) * 0.02)
+        self.adaln = LoRAAdaLN(bn_dim, rank=lora_rank, alpha=1.0)
+
+        self.skip3_proj = nn.Conv2d(40, 24, 1, bias=True)
+        self.skip2_proj = nn.Conv2d(24, 16, 1, bias=True)
+
+        self.dec3_proj = nn.Conv2d(bn_dim, 24, 1, bias=True)
+        self.dec3_proj_bn = nn.BatchNorm2d(24)
+        self.dec3 = DSConvBlock(24, 24)
+
+        self.dec2_proj = nn.Conv2d(24, 16, 1, bias=True)
+        self.dec2_proj_bn = nn.BatchNorm2d(16)
+        self.dec2 = DSConvBlock(16, 16)
+
+        self.dec1_proj = nn.Conv2d(16, 16, 1, bias=True)
+        self.dec1_proj_bn = nn.BatchNorm2d(16)
+        self.dec1 = DSConvBlock(16, 16)
+
+        self.up = nn.Upsample(scale_factor=2, mode="nearest")
+        self.relu = nn.ReLU(inplace=True)
+
+        self.head = DecomposedHead(in_ch=16)
+
+    @staticmethod
+    def preprocess_input(rgb: torch.Tensor) -> torch.Tensor:
+        return MangaNetV5.preprocess_input(rgb)
+
+    def forward(self, x: torch.Tensor, style_idx: int | None = None,
+                return_bottleneck: bool = False):
+        if x.shape[1] == 3:
+            x = self.preprocess_input(x)
+
+        B = x.shape[0]
+        if style_idx is not None:
+            style = self.style_tokens[style_idx]
+        else:
+            idx = torch.randint(self.n_styles, (B,), device=x.device)
+            style = self.style_tokens[idx]
+
+        e1 = self.enc1(x)
+        e2 = self.enc2_se(self.enc2(self.pool(e1)))
+        e3 = self.enc3_se(self.enc3(self.pool(e2)))
+
+        b = self.bottleneck(self.pool(e3))
+        b = self.attn(b)
+        b = self.adaln(b, style)
+        bottleneck_feat = b
+
+        d3 = self.relu(self.dec3_proj_bn(self.dec3_proj(self.up(b))))
+        d3 = self.dec3(d3 + self.skip3_proj(e3))
+
+        d2 = self.relu(self.dec2_proj_bn(self.dec2_proj(self.up(d3))))
+        d2 = self.dec2(d2 + self.skip2_proj(e2))
+
+        d1 = self.relu(self.dec1_proj_bn(self.dec1_proj(self.up(d2))))
+        d1 = self.dec1(d1 + e1)
+
+        output, line_mask, tone_map = self.head(d1)
+
+        if return_bottleneck:
+            return output, line_mask, tone_map, bottleneck_feat
         return output, line_mask, tone_map
 
 

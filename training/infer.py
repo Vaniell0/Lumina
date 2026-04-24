@@ -8,7 +8,8 @@ import cv2
 import numpy as np
 import torch
 
-from model import MangaNetV3, MangaNetV4, MangaNetV5, MangaNetV6
+from model import (MangaNetV3, MangaNetV4, MangaNetV5, MangaNetV6,
+                   MangaNetV7, MangaNetV7Mini)
 
 
 def load_and_preprocess(path: str, size: int = 0) -> tuple[torch.Tensor, tuple[int, int]]:
@@ -45,16 +46,22 @@ def main():
     parser.add_argument("--model", default="models/manga.pt", help="Model checkpoint")
     parser.add_argument("--output", "-o", default="/tmp/manga_infer.png", help="Output path")
     parser.add_argument("--size", type=int, default=0, help="Processing size (0=native resolution)")
-    parser.add_argument("--model-type", choices=["manga-v3", "manga-v4", "manga-v5", "manga-v6"],
-                        default="manga-v6", help="Model architecture")
+    parser.add_argument("--model-type",
+                        choices=["manga-v3", "manga-v4", "manga-v5", "manga-v6",
+                                 "manga-v7", "manga-v7-mini"],
+                        default="manga-v7", help="Model architecture")
     parser.add_argument("--compare", action="store_true", help="Side-by-side input|output")
     parser.add_argument("--user-delta", default=None,
-                        help="V6 only: load a user-style delta checkpoint and use idx=8")
+                        help="V6/V7 only: load a user-style delta checkpoint and use idx=8")
     parser.add_argument("--style-idx", type=int, default=None,
-                        help="V6 only: force a specific style_idx (0-7 base, 8 if user-delta)")
+                        help="V6/V7 only: force a specific style_idx (0-7 base, 8 if user-delta)")
     args = parser.parse_args()
 
-    if args.model_type == "manga-v6":
+    if args.model_type == "manga-v7-mini":
+        model = MangaNetV7Mini()
+    elif args.model_type == "manga-v7":
+        model = MangaNetV7()
+    elif args.model_type == "manga-v6":
         model = MangaNetV6()
     elif args.model_type == "manga-v5":
         model = MangaNetV5()
@@ -64,10 +71,12 @@ def main():
         model = MangaNetV3()
 
     ckpt = torch.load(args.model, map_location="cpu", weights_only=True)
-    if isinstance(model, MangaNetV6):
+    if isinstance(model, (MangaNetV6, MangaNetV7)):
         ckpt = MangaNetV6.remap_v5_keys(ckpt)
+    if isinstance(model, MangaNetV7):
+        ckpt = MangaNetV7.remap_v6_keys(ckpt)
     model.load_state_dict(ckpt, strict=False)
-    if args.user_delta and isinstance(model, MangaNetV6):
+    if args.user_delta and isinstance(model, (MangaNetV6, MangaNetV7)):
         model.enable_user_style()
         delta = torch.load(args.user_delta, map_location="cpu", weights_only=True)
         model.load_state_dict(delta, strict=False)
@@ -79,7 +88,7 @@ def main():
     decomposed = True  # V3/V4 always have decomposed head
 
     with torch.no_grad():
-        if isinstance(model, MangaNetV6):
+        if isinstance(model, (MangaNetV6, MangaNetV7, MangaNetV7Mini)):
             out, line_mask, tone_map = model(inp, style_idx=args.style_idx)
         elif decomposed:
             out, line_mask, tone_map = model(inp)

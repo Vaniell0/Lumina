@@ -32,6 +32,7 @@ def _safe_save(state_dict, path):
     torch.save(state_dict, path)
 from model import (DSUNetSE, CharGridNet, PixelArtNet,
                    MangaNetV3, MangaNetV4, MangaNetV5, MangaNetV6,
+                   MangaNetV7, MangaNetV7Mini,
                    VJepaDistiller, VJepaAdapter, count_params)
 from losses import sobel_edges_batch as _sobel_edges_batch
 from losses import weighted_l1 as _weighted_l1
@@ -1232,10 +1233,13 @@ def train_manga_v6(args):
           f"input size: {args.size}x{args.size}")
     print(f"Train: {n_train} (augmented), Val: {n_val}")
 
-    model = MangaNetV6().to(device)
+    model_class = getattr(args, '_model_class', MangaNetV6)
+    model = model_class().to(device)
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=True)
         state = MangaNetV6.remap_v5_keys(state)
+        if model_class is MangaNetV7:
+            state = MangaNetV7.remap_v6_keys(state)
         missing, unexpected = model.load_state_dict(state, strict=False)
         print(f"Resumed from: {args.resume}")
         if missing:
@@ -1244,9 +1248,9 @@ def train_manga_v6(args):
             if lora_missing:
                 print(f"  LoRA (random init): {len(lora_missing)} keys")
             if other:
-                print(f"  Other new layers: {other}")
+                print(f"  Other new layers: {len(other)} ({other[:3]}...)")
         if unexpected:
-            print(f"  Dropped (not in V6): {unexpected}")
+            print(f"  Dropped (not in target): {len(unexpected)}")
     print(f"Model params: {count_params(model):,}")
 
     # Optional V-JEPA feature distillation
@@ -1261,9 +1265,9 @@ def train_manga_v6(args):
               f"adapter params={count_params(distill_adapter):,}, weight={distill_weight}")
 
     output_parent = Path(args.output).parent
-    checkpoints_dir = output_parent / "checkpoints_v6"
+    checkpoints_dir = output_parent / getattr(args, '_checkpoints_subdir', 'checkpoints_v6')
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
-    samples_dir = output_parent / "samples_v6"
+    samples_dir = output_parent / getattr(args, '_samples_subdir', 'samples_v6')
     samples_dir.mkdir(parents=True, exist_ok=True)
     sample_every = getattr(args, 'sample_every', 1)
 
@@ -1488,6 +1492,245 @@ def train_manga_v6(args):
     print(f"Checkpoints: {checkpoints_dir}/", flush=True)
 
 
+def train_manga_v7(args):
+    """Train MangaNetV7 — same pipeline as V6 but with Swin window attention."""
+    args._model_class = MangaNetV7
+    args._checkpoints_subdir = "checkpoints_v7"
+    args._samples_subdir = "samples_v7"
+    args._v6_compat_remap = True
+    train_manga_v6(args)
+
+
+def train_manga_v7_mini(args):
+    """Train MangaNetV7Mini — compact ~34K network, single Swin block, no deep supervision."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
+    import json
+    from tqdm import tqdm
+    import random as _rnd
+    from torch.utils.data import Subset
+    from metrics import compute_metrics, compute_decomposed_metrics, composite_score_v3
+
+    full_dataset = MangaDataset(args.data_dir, size=args.size)
+    full_size = len(full_dataset)
+    limit = getattr(args, 'limit', 0)
+    resample = limit > 0 and limit < full_size
+
+    train_dataset = MangaDataset(args.data_dir, size=args.size, augment=True)
+    val_dataset   = MangaDataset(args.data_dir, size=args.size)
+
+    def _make_loaders():
+        if resample:
+            indices = _rnd.sample(range(full_size), limit)
+        else:
+            indices = list(range(full_size))
+        n_v = max(1, len(indices) // 10)
+        n_t = len(indices) - n_v
+        t_loader = DataLoader(Subset(train_dataset, indices[:n_t]),
+                              batch_size=args.batch_size, shuffle=True,
+                              num_workers=min(2, os.cpu_count() or 1),
+                              pin_memory=True)
+        v_loader = DataLoader(Subset(val_dataset, indices[n_t:]),
+                              batch_size=args.batch_size,
+                              num_workers=min(2, os.cpu_count() or 1),
+                              pin_memory=True)
+        return t_loader, v_loader, n_t, n_v
+
+    train_loader, val_loader, n_train, n_val = _make_loaders()
+    effective = limit if resample else full_size
+    print(f"Dataset: {effective}/{full_size} samples"
+          f"{' (resample each epoch)' if resample else ''}, size {args.size}x{args.size}")
+    print(f"Train: {n_train} (augmented), Val: {n_val}")
+
+    model = MangaNetV7Mini().to(device)
+    if args.resume:
+        state = torch.load(args.resume, map_location=device, weights_only=True)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        if missing or unexpected:
+            print(f"Resume: missing={len(missing)}, unexpected={len(unexpected)}")
+    print(f"Model params: {count_params(model):,}")
+
+    distiller = None
+    distill_adapter = None
+    distill_weight = float(getattr(args, 'distill_weight', 0.0))
+    if getattr(args, 'distill_vjepa', False):
+        prefer = getattr(args, 'distill_backend', 'auto')
+        distiller = VJepaDistiller(device=device, prefer=prefer)
+        # V7Mini bottleneck is 40-channel, so adapter input differs from V6/V7.
+        distill_adapter = VJepaAdapter(in_channels=40, out_dim=distiller.feat_dim).to(device)
+        print(f"Distillation ON: teacher={distiller.backend}, feat_dim={distiller.feat_dim}, "
+              f"adapter params={count_params(distill_adapter):,}, weight={distill_weight}")
+
+    output_parent = Path(args.output).parent
+    checkpoints_dir = output_parent / "checkpoints_v7_mini"
+    samples_dir     = output_parent / "samples_v7_mini"
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    samples_dir.mkdir(parents=True, exist_ok=True)
+    sample_every = getattr(args, 'sample_every', 1)
+
+    l1_loss = nn.L1Loss()
+    trainable = list(model.parameters())
+    if distill_adapter is not None:
+        trainable += list(distill_adapter.parameters())
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        optimizer, T_0=30, T_mult=2)
+
+    # Loss weights (same semantics as V6 train)
+    edge_weight        = args.edge_weight
+    bin_weight         = max(args.bin_weight, 0.3)
+    ffl_weight         = args.ffl_weight
+    dark_boost         = min(args.dark_boost, 1.5)
+    line_sup_weight    = 0.8
+    tone_smooth_weight = 0.15
+    white_area_weight  = 0.2
+    line_exist_weight  = 0.5
+    bimodal_weight     = 0.1
+    line_sharp_weight  = 0.05
+    tone_flat_weight   = 0.1
+
+    use_amp = device.type == "cuda"
+    scaler = GradScaler("cuda", enabled=use_amp)
+
+    best_val_loss = float("inf")
+    best_composite = 0.0
+    val_every = getattr(args, 'val_every', 1)
+
+    def _compute_loss(output, line_mask, tone_map, targets, target_edges):
+        loss_l1        = _weighted_l1(output, targets, dark_boost=dark_boost)
+        pred_edges     = _sobel_edges_batch(output)
+        loss_edge      = l1_loss(pred_edges, target_edges)
+        loss_bin       = _binarization_loss(line_mask.expand(-1, 3, -1, -1))
+        loss_line_sup  = _line_supervision_loss(line_mask, target_edges)
+        loss_tone_sm   = _tone_smoothness_loss(tone_map, line_mask)
+        loss_white     = _white_area_loss(tone_map, targets)
+        loss_ffl       = _focal_frequency_loss(output, targets)
+        loss_line_ex   = torch.clamp(
+            0.3 - line_mask.max(dim=-1)[0].max(dim=-1)[0].mean(), min=0.0)
+        loss_bimodal   = _bimodal_loss(output)
+        loss_sharp     = _line_sharpness_loss(line_mask)
+        loss_flat      = _tone_flatness_loss(tone_map, line_mask)
+        return (loss_l1
+                + edge_weight * loss_edge
+                + bin_weight * loss_bin
+                + line_sup_weight * loss_line_sup
+                + tone_smooth_weight * loss_tone_sm
+                + white_area_weight * loss_white
+                + ffl_weight * loss_ffl
+                + line_exist_weight * loss_line_ex
+                + bimodal_weight * loss_bimodal
+                + line_sharp_weight * loss_sharp
+                + tone_flat_weight * loss_flat)
+
+    try:
+        for epoch in range(args.epochs):
+            if resample:
+                train_loader, val_loader, n_train, n_val = _make_loaders()
+            model.train()
+            train_total = 0.0
+            pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}",
+                        leave=False, unit="batch")
+            for inputs, targets, target_edges in pbar:
+                inputs = inputs.to(device); targets = targets.to(device)
+                target_edges = target_edges.to(device)
+                with autocast("cuda", enabled=use_amp):
+                    if distiller is not None:
+                        out, line, tone, feat = model(inputs, return_bottleneck=True)
+                    else:
+                        out, line, tone = model(inputs)
+                    loss = _compute_loss(out, line, tone, targets, target_edges)
+                    if distiller is not None:
+                        student_proj = distill_adapter(feat)
+                        teacher_feat = distiller.extract(inputs[:, :3])
+                        loss = loss + distill_weight * _feature_distill_loss(
+                            student_proj, teacher_feat)
+                optimizer.zero_grad()
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+                train_total += loss.item() * inputs.size(0)
+                pbar.set_postfix(loss=f"{loss.item():.4f}")
+            pbar.close()
+            train_total /= n_train
+            scheduler.step()
+
+            _safe_save(model.state_dict(), checkpoints_dir / f"epoch_{epoch+1:03d}.pt")
+
+            run_val = (epoch + 1) % val_every == 0 or epoch == 0
+            if run_val:
+                model.eval()
+                val_total = 0.0
+                preds, tgts, lines, tones = [], [], [], []
+                with torch.no_grad():
+                    for inputs, targets, target_edges in val_loader:
+                        inputs = inputs.to(device); targets = targets.to(device)
+                        target_edges = target_edges.to(device)
+                        with autocast("cuda", enabled=use_amp):
+                            out, line, tone = model(inputs)
+                            val_total += _compute_loss(out, line, tone,
+                                                       targets, target_edges).item() * inputs.size(0)
+                        preds.append(out.float().cpu()); tgts.append(targets.float().cpu())
+                        lines.append(line.float().cpu()); tones.append(tone.float().cpu())
+                val_total /= n_val
+                base_m = compute_metrics(torch.cat(preds), torch.cat(tgts))
+                decomp_m = compute_decomposed_metrics(torch.cat(lines), torch.cat(tones),
+                                                     torch.cat(tgts), model)
+                v3_composite = composite_score_v3(base_m, decomp_m)
+                with open(checkpoints_dir / f"epoch_{epoch+1:03d}_metrics.json", "w") as f:
+                    json.dump({
+                        "epoch": epoch+1, "train_loss": train_total, "val_loss": val_total,
+                        "composite_v3": v3_composite,
+                        "base": base_m.to_dict(), "decomposed": decomp_m.to_dict(),
+                    }, f, indent=2, default=lambda x: float(x))
+            else:
+                val_total = best_val_loss
+                v3_composite = best_composite
+
+            lr = optimizer.param_groups[0]["lr"]
+            val_str  = f"val={val_total:.6f}" if run_val else "val=skip"
+            comp_str = f"comp={v3_composite:.4f}" if run_val else ""
+            print(f"Epoch {epoch+1:3d}/{args.epochs}  "
+                  f"train={train_total:.6f}  {val_str}  {comp_str}  lr={lr:.2e}", flush=True)
+
+            if run_val and val_total < best_val_loss:
+                best_val_loss = val_total
+                _safe_save(model.state_dict(), args.output)
+                print(f"  -> Saved best (val={val_total:.6f})", flush=True)
+            if run_val and v3_composite > best_composite:
+                best_composite = v3_composite
+                path_best = Path(args.output).with_suffix('.best_composite.pt')
+                _safe_save(model.state_dict(), path_best)
+                print(f"  -> Best composite {v3_composite:.4f} -> {path_best}", flush=True)
+
+            if sample_every > 0 and (epoch + 1) % sample_every == 0:
+                model.eval()
+                with torch.no_grad():
+                    s_in, s_tgt, _ = next(iter(val_loader))
+                    s_out, s_line, s_tone = model(s_in.to(device))
+                    s_out, s_line, s_tone = s_out.cpu(), s_line.cpu(), s_tone.cpu()
+                    n = min(4, s_in.size(0))
+                    rows = []
+                    for i in range(n):
+                        inp_np  = (s_in[i].permute(1,2,0).numpy()*255).astype(np.uint8)
+                        out_np  = (s_out[i].clamp(0,1).permute(1,2,0).numpy()*255).astype(np.uint8)
+                        tgt_np  = (s_tgt[i].permute(1,2,0).numpy()*255).astype(np.uint8)
+                        line_np = (s_line[i,0].clamp(0,1).numpy()*255).astype(np.uint8)
+                        line_np = np.stack([line_np]*3, axis=-1)
+                        tone_np = (s_tone[i,0].clamp(0,1).numpy()*255).astype(np.uint8)
+                        tone_np = np.stack([tone_np]*3, axis=-1)
+                        rows.append(np.concatenate([inp_np, out_np, tgt_np, line_np, tone_np], axis=1))
+                    grid_bgr = cv2.cvtColor(np.concatenate(rows, axis=0), cv2.COLOR_RGB2BGR)
+                    cv2.imwrite(str(samples_dir / f"epoch_{epoch+1:03d}.png"), grid_bgr)
+    except KeyboardInterrupt:
+        print("\nInterrupted. Saving current model...", flush=True)
+        _safe_save(model.state_dict(), args.output)
+
+    print(f"\nTraining complete. Best val={best_val_loss:.6f}, "
+          f"Best composite={best_composite:.4f}", flush=True)
+    print(f"Model saved to: {args.output}", flush=True)
+
+
 def fine_tune_user_style_v6(args):
     """Fine-tune a V6 model's 9th user-style slot on a small personal dataset.
 
@@ -1559,9 +1802,9 @@ def main():
     parser.add_argument("--model-type",
                         choices=["style", "chargrid", "pixelart",
                                  "manga-v3", "manga-v4", "manga-v5", "manga-v6",
-                                 "manga-v6-user"],
+                                 "manga-v6-user", "manga-v7", "manga-v7-mini"],
                         default="style",
-                        help="Model type (manga-v6-user = LoRA user-style fine-tune)")
+                        help="Model type (manga-v7 = Swin attn, manga-v7-mini = ~34K compact)")
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -1606,6 +1849,10 @@ def main():
 
     if args.model_type == "manga-v6-user":
         fine_tune_user_style_v6(args)
+    elif args.model_type == "manga-v7-mini":
+        train_manga_v7_mini(args)
+    elif args.model_type == "manga-v7":
+        train_manga_v7(args)
     elif args.model_type == "manga-v6":
         train_manga_v6(args)
     elif args.model_type == "manga-v5":
