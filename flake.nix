@@ -21,8 +21,11 @@
               !(b == "build" || b == "result" || b == ".git" || b == ".direnv");
           };
 
-          nativeDeps = with pkgs; [ cmake ninja pkg-config ];
-          cppDeps    = with pkgs; [ opencv fmt spdlog nlohmann_json ];
+          nativeDeps = with pkgs; [ cmake ninja pkg-config shaderc ];
+          cppDeps    = with pkgs; [
+            opencv fmt spdlog nlohmann_json
+            vulkan-headers vulkan-loader kompute
+          ];
 
           pythonTraining = pkgs.python3.withPackages (ps: with ps; [
             torch numpy opencv4 pillow tqdm
@@ -55,10 +58,11 @@
         let p = mkProject pkgs; in {
           default = (pkgs.mkShell.override { inherit (p) stdenv; }) {
             inputsFrom = [ p.lumina ];
-            packages = [ p.pythonTraining pkgs.clang-tools ];
+            packages = [ p.pythonTraining pkgs.clang-tools pkgs.vulkan-tools ];
             shellHook = ''
               echo "Lumina dev shell: $(g++ --version | head -1)"
-              echo "  C++23 inference + Python training (torch)"
+              echo "  C++23 inference + Python training (torch) + Vulkan/Kompute"
+              export VK_ICD_FILENAMES=/run/opengl-driver/share/vulkan/icd.d/intel_icd.x86_64.json
             '';
           };
         });

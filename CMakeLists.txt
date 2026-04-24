@@ -13,8 +13,41 @@ find_package(spdlog REQUIRED)
 find_package(fmt REQUIRED)
 find_package(nlohmann_json REQUIRED)
 
+option(LUMINA_WITH_VULKAN "Build Vulkan/Kompute GPU inference backend" ON)
+if(LUMINA_WITH_VULKAN)
+    find_package(Vulkan REQUIRED)
+    find_package(kompute CONFIG REQUIRED)
+    find_program(GLSLC_EXECUTABLE glslc REQUIRED)
+    message(STATUS "Vulkan: ${Vulkan_VERSION} (${Vulkan_LIBRARIES})")
+    message(STATUS "Kompute: found (CMake config)")
+    message(STATUS "glslc: ${GLSLC_EXECUTABLE}")
+endif()
+
+# ── Compile GLSL compute shaders to SPIR-V ───────────────────────
+if(LUMINA_WITH_VULKAN)
+    set(LUMINA_SHADER_SRC_DIR  ${CMAKE_CURRENT_SOURCE_DIR}/src/neural/vulkan/shaders)
+    set(LUMINA_SHADER_BIN_DIR  ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+    file(MAKE_DIRECTORY ${LUMINA_SHADER_BIN_DIR})
+
+    set(LUMINA_SHADERS conv2d)
+    set(LUMINA_SPV_FILES)
+    foreach(shader ${LUMINA_SHADERS})
+        set(src "${LUMINA_SHADER_SRC_DIR}/${shader}.comp")
+        set(bin "${LUMINA_SHADER_BIN_DIR}/${shader}.spv")
+        add_custom_command(
+            OUTPUT  ${bin}
+            COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 ${src} -o ${bin}
+            DEPENDS ${src}
+            COMMENT "GLSL→SPIR-V: ${shader}.comp"
+            VERBATIM
+        )
+        list(APPEND LUMINA_SPV_FILES ${bin})
+    endforeach()
+    add_custom_target(lumina_shaders ALL DEPENDS ${LUMINA_SPV_FILES})
+endif()
+
 # ── Core library ─────────────────────────────────────────────────
-add_library(lumina STATIC
+set(LUMINA_SOURCES
     src/analyzer.cpp
     src/svg_writer.cpp
     src/styles/ascii.cpp
@@ -25,6 +58,22 @@ add_library(lumina STATIC
     src/compositor.cpp
     src/coordinator.cpp
 )
+if(LUMINA_WITH_VULKAN)
+    list(APPEND LUMINA_SOURCES
+        src/neural/vulkan/context.cpp
+        src/neural/vulkan/vtensor.cpp
+        src/neural/vulkan/conv2d.cpp
+    )
+endif()
+
+add_library(lumina STATIC ${LUMINA_SOURCES})
+if(LUMINA_WITH_VULKAN)
+    add_dependencies(lumina lumina_shaders)
+    target_compile_definitions(lumina PUBLIC LUMINA_WITH_VULKAN=1)
+    target_compile_definitions(lumina PRIVATE
+        LUMINA_SHADER_DIR="${LUMINA_SHADER_BIN_DIR}")
+    target_link_libraries(lumina PUBLIC Vulkan::Vulkan kompute::kompute)
+endif()
 
 # Use CMAKE_CURRENT_SOURCE_DIR (not CMAKE_SOURCE_DIR) so it works as subdir
 target_include_directories(lumina PUBLIC
@@ -60,6 +109,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(lumina_cli src/main.cpp)
     target_link_libraries(lumina_cli PRIVATE lumina)
     message(STATUS "Lumina v${PROJECT_VERSION} → ./lumina_cli <style> <image> [options]")
+
+    if(LUMINA_WITH_VULKAN)
+        add_executable(test_vulkan_conv2d tests/test_vulkan_conv2d.cpp)
+        target_link_libraries(test_vulkan_conv2d PRIVATE lumina)
+    endif()
 endif()
 
 # ── Install ──────────────────────────────────────────────────────
