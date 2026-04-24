@@ -541,6 +541,34 @@ class AdaLN(nn.Module):
         return gamma * self.norm(x) + beta
 
 
+class FreqMod(nn.Module):
+    """Frequency Modulation block — like SE but uses both low-freq and high-freq statistics.
+
+    Splits input into low-freq (avg pool) and high-freq (residual),
+    computes per-channel gating based on both frequency bands.
+    ~5K params for dim=80.
+    """
+
+    def __init__(self, dim: int, reduction: int = 4):
+        super().__init__()
+        self.pool = nn.AvgPool2d(5, stride=1, padding=2)
+        mid = dim // reduction
+        self.fc = nn.Sequential(
+            nn.Linear(dim * 2, mid),
+            nn.ReLU(inplace=True),
+            nn.Linear(mid, dim),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        low = self.pool(x)
+        high = (x - low).abs()
+        low_stat = low.mean(dim=(2, 3))   # (B, C)
+        high_stat = high.mean(dim=(2, 3)) # (B, C)
+        gate = self.fc(torch.cat([low_stat, high_stat], dim=1))  # (B, C)
+        return x * gate.unsqueeze(-1).unsqueeze(-1)
+
+
 class MangaNetV4(nn.Module):
     """
     V4: Hybrid CNN + Bottleneck Attention + Style Tokens.
@@ -676,6 +704,198 @@ class MangaNetV4(nn.Module):
         return self.head(d1)  # (output_3ch, line_mask, tone_map)
 
 
+class MangaNetV5(nn.Module):
+    """
+    V5: Improved training + architectural upgrade over V4.
+
+    Key changes from V4:
+    1. 6ch input: RGB(3) + Sobel(1) + Laplacian(1) + LocalContrast(1)
+    2. FreqMod in bottleneck (replaces simple SE — sees both low+high freq)
+    3. SE blocks in decoder stages (dec3, dec2, dec1)
+    4. Double dilation in encoder: dilation=2 + dilation=4
+    5. Deep supervision (train only): aux DecomposedHead at H/2 and H/4
+
+    ~200K params (inference), same as V4 at inference.
+    """
+
+    N_STYLES = 8
+    STYLE_NAMES = [
+        "clean_lines", "heavy_ink", "screentone", "hatching",
+        "spot_blacks", "soft_shading", "minimal", "detailed",
+    ]
+
+    def __init__(self, n_styles: int = 8, n_attn_blocks: int = 2):
+        super().__init__()
+        self.n_styles = n_styles
+        bn_dim = 80
+
+        # Encoder: 6ch input (RGB + Sobel + Laplacian + LocalContrast)
+        self.enc1 = DSConvBlock(6, 32)
+        self.enc2 = DSConvBlock(32, 56)
+        self.enc2_se = SEBlock(56, reduction=4)
+        self.enc3 = DSConvBlock(56, 80)
+        self.enc3_se = SEBlock(80, reduction=4)
+        self.pool = nn.MaxPool2d(2, 2)
+
+        # Double dilation for expanded receptive field
+        self.dilated1 = DilatedDSConv(80, dilation=2)   # +8px RF
+        self.dilated2 = DilatedDSConv(80, dilation=4)   # +16px RF
+
+        # Bottleneck: DSConv + Attention + FreqMod
+        self.bottleneck = DSConvBlock(80, bn_dim)
+        self.attn_blocks = nn.ModuleList([
+            LightAttentionBlock(bn_dim, heads=4) for _ in range(n_attn_blocks)
+        ])
+
+        # Style tokens + AdaLN
+        self.style_tokens = nn.Parameter(torch.randn(n_styles, bn_dim) * 0.02)
+        self.adaln = AdaLN(bn_dim)
+
+        # FreqMod after AdaLN
+        self.freqmod = FreqMod(bn_dim, reduction=4)
+
+        # Skip projections: adapt encoder channels to decoder channels
+        self.skip3_proj = nn.Conv2d(80, 56, 1, bias=True)
+        self.skip2_proj = nn.Conv2d(56, 32, 1, bias=True)
+
+        # Decoder with SFT modulation + SE blocks
+        # Stage 3: 80→56
+        self.dec3_proj = nn.Conv2d(bn_dim, 56, 1, bias=True)
+        self.dec3_proj_bn = nn.BatchNorm2d(56)
+        self.sft3 = SFTBlock(56)
+        self.dec3 = DSConvBlock(56, 56)
+        self.dec3_se = SEBlock(56, reduction=4)
+
+        # Stage 2: 56→32
+        self.dec2_proj = nn.Conv2d(56, 32, 1, bias=True)
+        self.dec2_proj_bn = nn.BatchNorm2d(32)
+        self.sft2 = SFTBlock(32)
+        self.dec2 = DSConvBlock(32, 32)
+        self.dec2_se = SEBlock(32, reduction=4)
+
+        # Stage 1: 32→32
+        self.dec1_proj = nn.Conv2d(32, 32, 1, bias=True)
+        self.dec1_proj_bn = nn.BatchNorm2d(32)
+        self.sft1 = SFTBlock(32)
+        self.dec1 = DSConvBlock(32, 32)
+        self.dec1_se = SEBlock(32, reduction=4)
+
+        self.up = nn.Upsample(scale_factor=2, mode="nearest")
+        self.relu = nn.ReLU(inplace=True)
+
+        # Main decomposed head (full resolution)
+        self.head = DecomposedHead(in_ch=32)
+
+        # Deep supervision heads (train only) — at H/2 and H/4
+        self.aux_head_half = DecomposedHead(in_ch=32)    # dec2 output (H/2)
+        self.aux_head_quarter = DecomposedHead(in_ch=56)  # dec3 output (H/4)
+
+    @staticmethod
+    def preprocess_input(rgb: torch.Tensor) -> torch.Tensor:
+        """Compute 6-channel input: RGB + Sobel + Laplacian + LocalContrast.
+
+        Input: (B, 3, H, W) RGB [0,1]
+        Output: (B, 6, H, W)
+        """
+        gray = rgb.mean(dim=1, keepdim=True)
+
+        # Sobel edges
+        sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]],
+                                dtype=rgb.dtype, device=rgb.device).view(1, 1, 3, 3)
+        sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]],
+                                dtype=rgb.dtype, device=rgb.device).view(1, 1, 3, 3)
+        gx = F.conv2d(gray, sobel_x, padding=1)
+        gy = F.conv2d(gray, sobel_y, padding=1)
+        edges = torch.sqrt(gx * gx + gy * gy + 1e-8)
+        edges = edges / (edges.amax(dim=(2, 3), keepdim=True) + 1e-8)
+
+        # Laplacian (2nd order — catches screentone dots and fine hatching)
+        lap_k = torch.tensor([[0, 1, 0], [1, -4, 1], [0, 1, 0]],
+                              dtype=rgb.dtype, device=rgb.device).view(1, 1, 3, 3)
+        laplacian = F.conv2d(gray, lap_k, padding=1).abs()
+        laplacian = laplacian / (laplacian.amax(dim=(2, 3), keepdim=True) + 1e-8)
+
+        # Local contrast: (pixel - local_mean) / (local_std + eps)
+        local_mean = F.avg_pool2d(gray, 5, stride=1, padding=2)
+        diff = gray - local_mean
+        local_var = F.avg_pool2d(diff * diff, 5, stride=1, padding=2)
+        local_contrast = diff / (torch.sqrt(local_var + 1e-6))
+        # Normalize to [0, 1]
+        lc_min = local_contrast.amin(dim=(2, 3), keepdim=True)
+        lc_max = local_contrast.amax(dim=(2, 3), keepdim=True)
+        local_contrast = (local_contrast - lc_min) / (lc_max - lc_min + 1e-8)
+
+        return torch.cat([rgb, edges, laplacian, local_contrast], dim=1)
+
+    def forward(self, x: torch.Tensor, style_idx: int | None = None,
+                deep_supervision: bool = False
+                ) -> tuple[torch.Tensor, ...]:
+        """Forward pass.
+
+        Args:
+            x: (B, 3, H, W) or (B, 6, H, W) input
+            style_idx: style token index (None = random per sample in training)
+            deep_supervision: if True, return aux outputs at H/2 and H/4
+
+        Returns:
+            Normal: (output_3ch, line_mask, tone_map)
+            Deep supervision: (output, line, tone, out_h2, line_h2, tone_h2, out_h4, line_h4, tone_h4)
+        """
+        # Preprocess to 6ch if needed
+        if x.shape[1] == 3:
+            x = self.preprocess_input(x)
+
+        B = x.shape[0]
+
+        # Select style token
+        if style_idx is not None:
+            style = self.style_tokens[style_idx]  # (dim,)
+        else:
+            idx = torch.randint(self.n_styles, (B,), device=x.device)
+            style = self.style_tokens[idx]  # (B, dim)
+
+        # Encoder
+        e1 = self.enc1(x)                           # H×W×32
+        e2 = self.enc2_se(self.enc2(self.pool(e1)))  # H/2×W/2×56
+        e3 = self.enc3_se(self.enc3(self.pool(e2)))  # H/4×W/4×80
+
+        # Double dilation for expanded receptive field
+        e3 = self.dilated1(e3)                       # RF +8px
+        e3 = self.dilated2(e3)                       # RF +16px
+
+        # Bottleneck with attention + style + FreqMod
+        b = self.bottleneck(self.pool(e3))           # H/8×W/8×80
+        for attn in self.attn_blocks:
+            b = attn(b)
+        b = self.adaln(b, style)
+        b = self.freqmod(b)
+
+        # Decoder with SFT modulation + SE
+        d3 = self.relu(self.dec3_proj_bn(self.dec3_proj(self.up(b))))  # H/4×W/4×56
+        d3 = self.sft3(d3, self.skip3_proj(e3))
+        d3 = self.dec3_se(self.dec3(d3))
+
+        d2 = self.relu(self.dec2_proj_bn(self.dec2_proj(self.up(d3))))  # H/2×W/2×32
+        d2 = self.sft2(d2, self.skip2_proj(e2))
+        d2 = self.dec2_se(self.dec2(d2))
+
+        d1 = self.relu(self.dec1_proj_bn(self.dec1_proj(self.up(d2))))  # H×W×32
+        d1 = self.sft1(d1, e1)
+        d1 = self.dec1_se(self.dec1(d1))
+
+        # Main head (full resolution)
+        output, line_mask, tone_map = self.head(d1)
+
+        if deep_supervision:
+            out_h2, line_h2, tone_h2 = self.aux_head_half(d2)      # H/2
+            out_h4, line_h4, tone_h4 = self.aux_head_quarter(d3)   # H/4
+            return (output, line_mask, tone_map,
+                    out_h2, line_h2, tone_h2,
+                    out_h4, line_h4, tone_h4)
+
+        return output, line_mask, tone_map
+
+
 def count_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
@@ -710,3 +930,13 @@ if __name__ == "__main__":
     print(f"MangaNetV4 params: {count_params(mg4):,}")
     out, line, tone = mg4(x256)
     print(f"MangaNetV4 output: {out.shape}, line: {line.shape}, tone: {tone.shape}")
+
+    mg5 = MangaNetV5()
+    print(f"MangaNetV5 params: {count_params(mg5):,}")
+    out, line, tone = mg5(x256)
+    print(f"MangaNetV5 output: {out.shape}, line: {line.shape}, tone: {tone.shape}")
+    # Deep supervision
+    results = mg5(x256, deep_supervision=True)
+    print(f"MangaNetV5 deep supervision: {len(results)} tensors")
+    for i, r in enumerate(results):
+        print(f"  [{i}]: {r.shape}")

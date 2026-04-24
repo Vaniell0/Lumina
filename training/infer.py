@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 
-from model import MangaNetV3, MangaNetV4
+from model import MangaNetV3, MangaNetV4, MangaNetV5
 
 
 def load_and_preprocess(path: str, size: int = 0) -> tuple[torch.Tensor, tuple[int, int]]:
@@ -45,12 +45,14 @@ def main():
     parser.add_argument("--model", default="models/manga.pt", help="Model checkpoint")
     parser.add_argument("--output", "-o", default="/tmp/manga_infer.png", help="Output path")
     parser.add_argument("--size", type=int, default=0, help="Processing size (0=native resolution)")
-    parser.add_argument("--model-type", choices=["manga-v3", "manga-v4"],
-                        default="manga-v4", help="Model architecture")
+    parser.add_argument("--model-type", choices=["manga-v3", "manga-v4", "manga-v5"],
+                        default="manga-v5", help="Model architecture")
     parser.add_argument("--compare", action="store_true", help="Side-by-side input|output")
     args = parser.parse_args()
 
-    if args.model_type == "manga-v4":
+    if args.model_type == "manga-v5":
+        model = MangaNetV5()
+    elif args.model_type == "manga-v4":
         model = MangaNetV4()
     else:
         model = MangaNetV3()

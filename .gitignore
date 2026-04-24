@@ -19,8 +19,9 @@
 **/data
 **/.venv
 **/__pycache__
-**/checkpoints
-**/samples
+**/checkpoints*
+**/samples*
+training/models/*.pt
 
 !tests/
 !models/

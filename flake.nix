@@ -1,46 +1,68 @@
 {
   description = "Lumina — Photo-to-Manga Neural Stylization";
 
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
-  };
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-  outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
-      let
-        pkgs = nixpkgs.legacyPackages.${system};
-      in {
-        devShells.default = pkgs.mkShell {
-          name = "lumina-dev";
-          nativeBuildInputs = with pkgs; [ gcc15 cmake ninja pkg-config ];
-          buildInputs = with pkgs; [
-            opencv fmt spdlog nlohmann_json
-            # C++ tooling
-            clang-tools
-            # Python training deps
-            (python3.withPackages (ps: with ps; [
-              torch numpy opencv4 pillow tqdm
-            ]))
-          ];
-          shellHook = ''
-            echo "Lumina dev shell ready (C++23 + Python training)"
-          '';
-        };
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems
+        (system: f (import nixpkgs { inherit system; }));
 
-        packages.default = pkgs.stdenv.mkDerivation {
-          pname = "lumina";
-          version = "0.2.0";
-          src = ./.;
-          nativeBuildInputs = with pkgs; [ cmake ninja ];
-          buildInputs = with pkgs; [ opencv fmt spdlog ];
-          cmakeFlags = [ "-DCMAKE_BUILD_TYPE=Release" ];
+      mkProject = pkgs:
+        let
+          stdenv = pkgs.gcc15Stdenv;
+          lib    = pkgs.lib;
 
-          meta = with pkgs.lib; {
-            description = "Photo-to-manga neural stylization (~100K params)";
-            license = licenses.mit;
+          src = lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type:
+              let b = builtins.baseNameOf path; in
+              !(b == "build" || b == "result" || b == ".git" || b == ".direnv");
           };
-        };
-      }
-    );
+
+          nativeDeps = with pkgs; [ cmake ninja pkg-config ];
+          cppDeps    = with pkgs; [ opencv fmt spdlog nlohmann_json ];
+
+          pythonTraining = pkgs.python3.withPackages (ps: with ps; [
+            torch numpy opencv4 pillow tqdm
+          ]);
+
+          lumina = stdenv.mkDerivation {
+            pname   = "lumina";
+            version = "0.2.0";
+            inherit src;
+
+            nativeBuildInputs = nativeDeps;
+            buildInputs       = cppDeps;
+
+            cmakeFlags = [ "-DCMAKE_BUILD_TYPE=Release" ];
+
+            meta = {
+              description = "Photo-to-manga neural stylization (~100K params)";
+              license     = lib.licenses.mit;
+              platforms   = lib.platforms.unix;
+            };
+          };
+        in { inherit lumina pythonTraining stdenv; };
+
+    in {
+      packages = forAllSystems (pkgs: {
+        default = (mkProject pkgs).lumina;
+      });
+
+      devShells = forAllSystems (pkgs:
+        let p = mkProject pkgs; in {
+          default = (pkgs.mkShell.override { inherit (p) stdenv; }) {
+            inputsFrom = [ p.lumina ];
+            packages = [ p.pythonTraining pkgs.clang-tools ];
+            shellHook = ''
+              echo "Lumina dev shell: $(g++ --version | head -1)"
+              echo "  C++23 inference + Python training (torch)"
+            '';
+          };
+        });
+
+      formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);
+    };
 }

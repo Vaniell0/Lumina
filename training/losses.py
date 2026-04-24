@@ -218,6 +218,46 @@ def tone_smoothness_loss(tone_map: torch.Tensor, line_mask: torch.Tensor) -> tor
     return F.conv2d(tone_area, lap, padding=1).abs().mean()
 
 
+def bimodal_loss(output: torch.Tensor) -> torch.Tensor:
+    """Penalize mid-tone pixels — manga has bimodal brightness (white paper + black ink).
+
+    Pixels in [0.3, 0.7] range get penalized. Encourages the model to commit
+    to either white or black rather than producing muddy grays.
+    """
+    gray = output.mean(dim=1)  # (B, H, W)
+    # Smooth penalty: peaks at 0.5, zero at 0.0 and 1.0
+    # Using sin^2 which is smooth and differentiable everywhere
+    penalty = torch.sin(gray * 3.14159) ** 2
+    return penalty.mean()
+
+
+def line_sharpness_loss(line_mask: torch.Tensor) -> torch.Tensor:
+    """Encourage sharp line edges via Laplacian magnitude.
+
+    High Laplacian = sharp edges in line_mask → good.
+    We maximize sharpness by minimizing -|Laplacian|.
+    """
+    lap = torch.tensor([[0, 1, 0], [1, -4, 1], [0, 1, 0]],
+                       dtype=line_mask.dtype, device=line_mask.device).view(1, 1, 3, 3)
+    lap_out = F.conv2d(line_mask, lap, padding=1)
+    return -lap_out.abs().mean()
+
+
+def tone_flatness_loss(tone_map: torch.Tensor, line_mask: torch.Tensor) -> torch.Tensor:
+    """Tone areas (non-line) should be locally flat — like fill or screentone, not gradients.
+
+    Computes local variance in non-line regions and penalizes it.
+    """
+    non_line = (1 - line_mask.detach())
+    # Local variance via avg_pool
+    local_mean = F.avg_pool2d(tone_map, 5, stride=1, padding=2)
+    diff = tone_map - local_mean
+    local_var = F.avg_pool2d(diff * diff, 5, stride=1, padding=2)
+    # Only penalize in non-line areas
+    masked_var = local_var * non_line
+    return masked_var.mean()
+
+
 def _build_vgg16_features(up_to_layer: int = 15) -> nn.Sequential:
     """Build VGG16 feature extractor without torchvision dependency.
 
