@@ -383,7 +383,8 @@ def train_manga_v3(args):
     resample = limit > 0 and limit < full_size
 
     train_dataset = MangaDataset(args.data_dir, size=args.size, augment=True)
-    val_dataset = MangaDataset(args.data_dir, size=args.size)
+    val_dataset = MangaDataset(args.data_dir, size=args.size,
+                               augment=getattr(args, 'augment_val', False))
 
     def _make_loaders():
         if resample:
@@ -645,7 +646,8 @@ def train_manga_v4(args):
     resample = limit > 0 and limit < full_size
 
     train_dataset = MangaDataset(args.data_dir, size=args.size, augment=True)
-    val_dataset = MangaDataset(args.data_dir, size=args.size)
+    val_dataset = MangaDataset(args.data_dir, size=args.size,
+                               augment=getattr(args, 'augment_val', False))
 
     def _make_loaders():
         if resample:
@@ -908,7 +910,8 @@ def train_manga_v5(args):
     resample = limit > 0 and limit < full_size
 
     train_dataset = MangaDataset(args.data_dir, size=args.size, augment=True)
-    val_dataset = MangaDataset(args.data_dir, size=args.size)
+    val_dataset = MangaDataset(args.data_dir, size=args.size,
+                               augment=getattr(args, 'augment_val', False))
 
     def _make_loaders():
         if resample:
@@ -1207,7 +1210,8 @@ def train_manga_v6(args):
     resample = limit > 0 and limit < full_size
 
     train_dataset = MangaDataset(args.data_dir, size=args.size, augment=True)
-    val_dataset = MangaDataset(args.data_dir, size=args.size)
+    val_dataset = MangaDataset(args.data_dir, size=args.size,
+                               augment=getattr(args, 'augment_val', False))
 
     def _make_loaders():
         if resample:
@@ -1584,7 +1588,8 @@ def train_manga_v7_mini(args):
     resample = limit > 0 and limit < full_size
 
     train_dataset = MangaDataset(args.data_dir, size=args.size, augment=True)
-    val_dataset   = MangaDataset(args.data_dir, size=args.size)
+    val_dataset   = MangaDataset(args.data_dir, size=args.size,
+                                 augment=getattr(args, 'augment_val', False))
 
     def _make_loaders():
         if resample:
@@ -1951,6 +1956,8 @@ def main():
                         help="manga-v7-mini only: path to trained V7 checkpoint to distill from")
     parser.add_argument("--student-resume", default=None,
                         help="manga-v7-mini only: resume a previous V7Mini checkpoint (student)")
+    parser.add_argument("--augment-val", action="store_true",
+                        help="Apply augmentations to val set too (required for self-reconstruction mode — otherwise val loss ≈ 0 when inputs/ and manga/ are the same files)")
     args = parser.parse_args()
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
